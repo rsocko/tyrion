@@ -87,6 +87,112 @@ describe('bill matching v1', () => {
     expect(result.candidates[0]?.transactionState).toBe('pending');
   });
 
+  it('ranks an abbreviated payee above an unrelated merchant', () => {
+    const result = rankBillMatchCandidatesV1(
+      { ...request(), payeeName: 'Lima Brothers Irrigation' },
+      [
+        transaction({
+          transactionRef: 'transaction-invented-glowbar',
+          merchantName: 'Glowbar',
+        }),
+        transaction({
+          transactionRef: 'transaction-invented-lima',
+          merchantName: 'Lima Brothers Irrigat',
+        }),
+      ]
+    );
+
+    expect(result.candidates.map((candidate) => candidate.scoreBasisPoints)).toEqual([
+      9_727, 8_500,
+    ]);
+    expect(result.candidates.map((candidate) => candidate.transactionRef)).toEqual([
+      'transaction-invented-lima',
+      'transaction-invented-glowbar',
+    ]);
+    expect(result.candidates[0]?.signals[2]).toEqual({
+      kind: 'payee',
+      strength: 'strong',
+      contributionBasisPoints: 1_227,
+    });
+    expect(result.candidates[1]?.signals[2]?.strength).toBe('none');
+  });
+
+  it('distinguishes exact, closer, and less-close payees', () => {
+    const result = rankBillMatchCandidatesV1(
+      { ...request(), payeeName: 'Lima Brothers Irrigation' },
+      [
+        transaction({ transactionRef: 'less-close', merchantName: 'Lima Brothers Irrigat' }),
+        transaction({ transactionRef: 'closer', merchantName: 'Lima Brothers Irrigati' }),
+        transaction({ transactionRef: 'typo', merchantName: 'Lima Brothers Irrigatiom' }),
+        transaction({ transactionRef: 'exact', merchantName: 'IRRIGATION, lima brothers' }),
+      ]
+    );
+
+    expect(result.candidates.map((candidate) => candidate.transactionRef)).toEqual([
+      'exact', 'typo', 'closer', 'less-close',
+    ]);
+    expect(result.candidates.map((candidate) => candidate.scoreBasisPoints)).toEqual([
+      10_000, 9_903, 9_812, 9_727,
+    ]);
+    expect(result.candidates.map((candidate) => candidate.signals[2]?.strength)).toEqual([
+      'exact', 'strong', 'strong', 'strong',
+    ]);
+  });
+
+  it('does not inflate short, unrelated, empty, or reused word matches', () => {
+    const cases = [
+      { payee: 'Lima', merchant: 'Limo', contribution: 0 },
+      { payee: 'Glowbar', merchant: 'Lima', contribution: 0 },
+      { payee: '!!!!', merchant: '???', contribution: 0 },
+      { payee: 'Alpha Alphabet', merchant: 'Alpha', contribution: 750 },
+      { payee: 'Irrigation', merchant: 'Irr', contribution: 0 },
+      { payee: 'Irrigation', merchant: 'Xrrigation', contribution: 0 },
+      { payee: 'Irrigation', merchant: 'Irrigatioz', contribution: 1_227 },
+      { payee: 'Utility', merchant: 'Utilty', contribution: 1_125 },
+      { payee: 'Utility', merchant: 'Utillity', contribution: 1_167 },
+      { payee: 'Utility', merchant: 'Utliity', contribution: 0 },
+    ];
+    for (const { payee, merchant, contribution } of cases) {
+      const result = rankBillMatchCandidatesV1(
+        { ...request(), payeeName: payee },
+        [transaction({ merchantName: merchant })]
+      );
+      expect(result.candidates[0]?.signals[2]?.contributionBasisPoints).toBe(
+        contribution
+      );
+      expect(result.candidates[0]?.signals[2]?.strength).not.toBe('exact');
+    }
+  });
+
+  it('retains Unicode names and normalized accents in exact matching', () => {
+    for (const [payee, merchant] of [
+      ['東京 電力', '東京 電力'],
+      ['Café Utility', 'cafe utility'],
+    ]) {
+      const result = rankBillMatchCandidatesV1(
+        { ...request(), payeeName: payee },
+        [transaction({ merchantName: merchant })]
+      );
+      expect(result.candidates[0]?.signals[2]).toEqual({
+        kind: 'payee',
+        strength: 'exact',
+        contributionBasisPoints: 1_500,
+      });
+    }
+  });
+
+  it('keeps partially overlapping payees below strong strength', () => {
+    const result = rankBillMatchCandidatesV1(
+      { ...request(), payeeName: 'Invented Utility Company' },
+      [transaction({ merchantName: 'Invented Market' })]
+    );
+    expect(result.candidates[0]?.signals[2]).toEqual({
+      kind: 'payee',
+      strength: 'partial',
+      contributionBasisPoints: 375,
+    });
+  });
+
   it('reports ambiguity when two qualifying candidates are too close', () => {
     const result = rankBillMatchCandidatesV1(request(), [
       transaction(),

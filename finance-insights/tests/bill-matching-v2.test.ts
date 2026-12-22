@@ -137,6 +137,35 @@ describe('bill matching v2', () => {
     expect(result.candidates[0]).not.toHaveProperty('receiptAssociation');
   });
 
+  it('exposes fuzzy payee ranking and signals through v2', () => {
+    const result = rankBillMatchCandidatesV2(
+      { ...request(), payee: 'Lima Brothers Irrigation', receiptEvidence: undefined },
+      [
+        transaction({
+          transactionRef: 'transaction-invented-glowbar',
+          merchantName: 'Glowbar',
+          payee: 'Glowbar',
+        }),
+        transaction({
+          transactionRef: 'transaction-invented-lima',
+          merchantName: 'Lima Brothers Irrigat',
+          payee: 'Lima Brothers Irrigat',
+        }),
+      ],
+      { ...searchContext, candidatePoolSize: 2 }
+    );
+
+    expect(result.candidates.map((candidate) => candidate.scoreBasisPoints)).toEqual([
+      9_727, 8_500,
+    ]);
+    expect(result.candidates[0]?.signals[2]).toEqual({
+      kind: 'payee',
+      strength: 'strong',
+      contributionBasisPoints: 1_227,
+    });
+    expect(result.candidates[0]?.scoreGapBasisPoints).toBe(1_227);
+  });
+
   it('accepts billDate as the fallback anchor and rejects unsafe scope fields', () => {
     const parsed = parseBillMatchRequestV2({
       contractVersion: '2.0',

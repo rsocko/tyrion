@@ -130,12 +130,22 @@ The score is the sum of four documented signals and is capped at 10000 basis poi
 | --- | ---: | --- |
 | Amount | 5500 | Exact absolute outflow amount receives full credit; values within tolerance decay linearly. |
 | Date | 2500 | Exact due date receives full credit; dates inside the requested window decay linearly. |
-| Payee | 1500 | Exact normalized token set receives full credit; otherwise deterministic token-set overlap is used. |
+| Payee | 1500 | Exact nonempty normalized token set receives full credit; otherwise weighted token-set overlap gives partial credit to conservative prefix abbreviations and single-character typos. |
 | Account | 500 | Exact account receives full credit. When no account is supplied, the signal is `notProvided` and neutral full credit prevents missing optional input from lowering every candidate. |
 
 Confidence is `high` at 9000 or above, `medium` at 7000 through 8999, and `low`
 below 7000. Signal `strength` is `exact`, `strong` (at least 70% of that signal),
 `partial`, `none`, or `notProvided`.
+
+Payee normalization lowercases, removes decomposed Latin combining marks, separates
+characters other than letters, marks, and digits, and compares unique sorted
+tokens. Non-exact tokens are paired once each, strongest first; their weighted
+intersection is divided by the weighted union, so extra words reduce similarity.
+Prefix matches require at least four characters and 70% of the longer word.
+Single-character insertions, deletions, or substitutions require at least five
+characters in the shorter word and the same first character. Non-exact word credit
+is capped at 95%; an empty normalized name receives no credit. This is a ranking
+heuristic, not proof of identity or payment.
 
 ## Failure behavior
 
