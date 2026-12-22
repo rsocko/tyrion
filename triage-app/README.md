@@ -214,10 +214,8 @@ image listens on port `3000`, runs as UID/GID `10001`, and reports liveness at
 manifest digest without rebuilding. Canonical Compose follows `latest`; `build-N`,
 the commit tag, and the digest support rollback and pinning.
 
-The approved development registry currently resolves Next.js 16.3.4 and Nano ID
-3.3.18. Sharp is independently overridden to patched 0.35.4. The Node development
-graphs pin PostCSS 8.5.25. The audit policy rejects every high- or critical-severity
-advisory; it has no temporary advisory exceptions.
+The Node dependency graphs use public-registry lockfiles. The audit policy rejects
+every high- or critical-severity advisory; it has no temporary advisory exceptions.
 
 Runtime configuration:
 
