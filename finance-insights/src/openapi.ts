@@ -82,6 +82,7 @@ export function createFinanceInsightsOpenApiV1(): Record<string, unknown> {
       z.toJSONSchema(schema, { target: 'draft-2020-12' }),
     ])
   );
+  preserveV1SchemaRepresentation(generatedSchemas);
   applyUtcTimestampFormats(generatedSchemas);
   applySemanticSchemaConstraints(generatedSchemas);
   applyStatusSpecificErrorSchemas(generatedSchemas);
@@ -415,6 +416,41 @@ function queryStringParameter(
       ...(pattern ? { pattern } : {}),
     },
   };
+}
+
+function preserveV1SchemaRepresentation(value: unknown): void {
+  if (Array.isArray(value)) {
+    for (const item of value) preserveV1SchemaRepresentation(item);
+    return;
+  }
+  if (typeof value !== 'object' || value === null) return;
+  const schema = value as Record<string, unknown>;
+  if (Array.isArray(schema.oneOf)) {
+    schema.anyOf = schema.oneOf;
+    delete schema.oneOf;
+  }
+  if (
+    Array.isArray(schema.type) &&
+    schema.type.length === 2 &&
+    schema.type[0] === 'boolean' &&
+    schema.type[1] === 'null'
+  ) {
+    schema.anyOf = [{ type: 'boolean' }, { type: 'null' }];
+    delete schema.type;
+  }
+  if (
+    Array.isArray(schema.prefixItems) &&
+    schema.items === false &&
+    schema.minItems === schema.prefixItems.length &&
+    schema.maxItems === schema.prefixItems.length
+  ) {
+    delete schema.items;
+    delete schema.minItems;
+    delete schema.maxItems;
+  }
+  for (const nested of Object.values(schema)) {
+    preserveV1SchemaRepresentation(nested);
+  }
 }
 
 function applySemanticSchemaConstraints(
