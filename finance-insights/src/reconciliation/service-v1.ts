@@ -194,10 +194,69 @@ function calendarDayDelta(left: string, right: string): number {
 function tokenSimilarity(left: string, right: string): number {
   const leftTokens = normalizedTokens(left);
   const rightTokens = normalizedTokens(right);
+  if (leftTokens.length === 0 || rightTokens.length === 0) return 0;
   if (leftTokens.join(' ') === rightTokens.join(' ')) return 1;
-  const intersection = leftTokens.filter((token) => rightTokens.includes(token));
-  const union = new Set([...leftTokens, ...rightTokens]);
-  return union.size === 0 ? 0 : intersection.length / union.size;
+
+  const pairs = leftTokens.flatMap((leftToken, leftIndex) =>
+    rightTokens.map((rightToken, rightIndex) => ({
+      leftIndex,
+      rightIndex,
+      similarity: wordSimilarity(leftToken, rightToken),
+    }))
+  );
+  pairs.sort(
+    (leftPair, rightPair) =>
+      rightPair.similarity - leftPair.similarity ||
+      leftPair.leftIndex - rightPair.leftIndex ||
+      leftPair.rightIndex - rightPair.rightIndex
+  );
+  const usedLeft = new Set<number>();
+  const usedRight = new Set<number>();
+  let intersection = 0;
+  for (const pair of pairs) {
+    if (pair.similarity === 0) break;
+    if (usedLeft.has(pair.leftIndex) || usedRight.has(pair.rightIndex)) continue;
+    usedLeft.add(pair.leftIndex);
+    usedRight.add(pair.rightIndex);
+    intersection += pair.similarity;
+  }
+  return intersection / (leftTokens.length + rightTokens.length - intersection);
+}
+
+function wordSimilarity(left: string, right: string): number {
+  if (left === right) return 1;
+  const shorter = left.length <= right.length ? left : right;
+  const longer = left.length <= right.length ? right : left;
+  if (
+    shorter.length >= 4 &&
+    longer.startsWith(shorter) &&
+    shorter.length / longer.length >= 0.7
+  ) {
+    return Math.min(0.95, shorter.length / longer.length);
+  }
+  if (
+    shorter.length < 5 ||
+    longer.length - shorter.length > 1 ||
+    shorter[0] !== longer[0]
+  ) {
+    return 0;
+  }
+  let shortIndex = 0;
+  let longIndex = 0;
+  let edits = 0;
+  while (shortIndex < shorter.length && longIndex < longer.length) {
+    if (shorter[shortIndex] === longer[longIndex]) {
+      shortIndex++;
+      longIndex++;
+    } else {
+      edits++;
+      if (edits > 1) return 0;
+      if (shorter.length === longer.length) shortIndex++;
+      longIndex++;
+    }
+  }
+  edits += longer.length - longIndex;
+  return edits === 1 ? Math.min(0.95, 1 - 1 / longer.length) : 0;
 }
 
 function normalizedTokens(value: string): string[] {
@@ -206,7 +265,8 @@ function normalizedTokens(value: string): string[] {
       value
         .normalize('NFKD')
         .toLocaleLowerCase('en-US')
-        .replace(/[^a-z0-9]+/g, ' ')
+        .replace(/(?<=\p{Script=Latin})\p{M}+/gu, '')
+        .replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ')
         .trim()
         .split(/\s+/)
         .filter(Boolean)
