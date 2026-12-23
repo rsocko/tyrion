@@ -57,6 +57,19 @@ ghcr.io/rsocko/tyrion-bridge:sha-<40-character-git-sha>
 ghcr.io/rsocko/tyrion-ui:sha-<40-character-git-sha>
 ```
 
+Missing images are built for `linux/amd64` with `docker buildx build --push`
+using a dedicated `docker-container` builder. BuildKit exports directly to GHCR,
+without loading into the Docker daemon image store or invoking `docker push`.
+The builder image is digest-pinned in `publish_images.py`; its initial pin resolves
+the Docker Hub `moby/buildkit:buildx-stable-1` index as of 2026-12-22.
+Minimal provenance is retained with the image; the builder is removed on success
+or failure. This avoids the daemon push path that repeatedly failed with GHCR
+`unknown blob` after layer upload. The failing logs do not establish which blob
+was missing or whether the underlying defect was in Docker or GHCR; this is a
+transport-path mitigation, not a confirmed upstream root-cause diagnosis.
+After export, the publisher verifies the registry digest and OCI revision before
+allowing any promotion.
+
 The publisher never replaces an existing commit tag. A retry verifies the tag's OCI
 revision label, reuses its digest, and builds only a missing counterpart before
 retrying promotion. GHCR itself permits package administrators to move tags, so the

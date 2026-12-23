@@ -15,6 +15,11 @@ BRIDGE_IMAGE = "ghcr.io/rsocko/tyrion-bridge"
 UI_IMAGE = "ghcr.io/rsocko/tyrion-ui"
 EXPECTED_REPOSITORY = "rsocko/tyrion"
 EXPECTED_REF = "refs/heads/main"
+BUILDER_NAME = "tyrion-production"
+BUILDKIT_IMAGE = (
+    "moby/buildkit:buildx-stable-1@"
+    "sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c"
+)
 SHA_PATTERN = re.compile(r"^[0-9a-f]{40}$")
 DIGEST_PATTERN = re.compile(r"^sha256:[0-9a-f]{64}$")
 RUN_NUMBER_PATTERN = re.compile(r"^[1-9][0-9]{0,18}$")
@@ -202,8 +207,15 @@ def build_and_push(
     runner(
         [
             "docker",
+            "buildx",
             "build",
+            "--builder",
+            BUILDER_NAME,
             "--pull",
+            "--platform",
+            "linux/amd64",
+            "--provenance=mode=min",
+            "--push",
             "--file",
             dockerfile,
             "--build-arg",
@@ -213,8 +225,10 @@ def build_and_push(
             ".",
         ]
     )
-    runner(["docker", "push", commit_reference])
-    return inspect_digest(commit_reference, runner)
+    digest = existing_commit_digest(commit_reference, sha, runner)
+    if digest is None:
+        raise PublicationError("Published commit tag is missing from the registry")
+    return digest
 
 
 def promote_and_verify(
@@ -251,6 +265,7 @@ def publish(
     bridge_commit = f"{BRIDGE_IMAGE}:sha-{sha}"
     ui_commit = f"{UI_IMAGE}:sha-{sha}"
     logged_in = False
+    builder_created = False
 
     try:
         runner(
@@ -268,6 +283,22 @@ def publish(
 
         bridge_digest = existing_commit_digest(bridge_commit, sha, runner)
         ui_digest = existing_commit_digest(ui_commit, sha, runner)
+
+        if bridge_digest is None or ui_digest is None:
+            runner(
+                [
+                    "docker",
+                    "buildx",
+                    "create",
+                    "--name",
+                    BUILDER_NAME,
+                    "--driver",
+                    "docker-container",
+                    "--driver-opt",
+                    f"image={BUILDKIT_IMAGE}",
+                ]
+            )
+            builder_created = True
 
         if bridge_digest is None:
             bridge_digest = build_and_push(BRIDGE_IMAGE, "Dockerfile", sha, runner)
@@ -298,6 +329,12 @@ def publish(
             promoted=promoted,
         )
     finally:
+        if builder_created:
+            cleanup = runner(
+                ["docker", "buildx", "rm", BUILDER_NAME], check=False
+            )
+            if cleanup.returncode != 0:
+                print("Unable to remove the publication builder.", file=sys.stderr)
         if logged_in:
             runner(["docker", "logout", "ghcr.io"], check=False)
 
