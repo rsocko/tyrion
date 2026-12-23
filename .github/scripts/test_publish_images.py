@@ -74,8 +74,8 @@ class FakeRunner:
             return publisher.CommandResult(
                 0, f"{self.remote_sha}\t{publisher.EXPECTED_REF}\n"
             )
-        if invocation[:2] == ("docker", "push"):
-            self.pushed.add(invocation[2])
+        if invocation[:3] == ("docker", "buildx", "build"):
+            self.pushed.add(invocation[invocation.index("--tag") + 1])
             return publisher.CommandResult(0)
         if invocation[:4] == (
             "docker",
@@ -85,7 +85,7 @@ class FakeRunner:
         ):
             reference = invocation[4]
             output_format = invocation[6]
-            if reference in self.existing_references:
+            if reference in self.existing_references or reference in self.pushed:
                 if output_format == "{{json .Image}}":
                     return publisher.CommandResult(
                         0,
@@ -131,7 +131,10 @@ class PublishImagesTests(unittest.TestCase):
         self.assertEqual(result.build_number, BUILD_NUMBER)
         self.assertTrue(result.promoted)
 
-        builds = [command for command in runner.commands if command[:2] == ("docker", "build")]
+        builds = [
+            command for command in runner.commands
+            if command[:3] == ("docker", "buildx", "build")
+        ]
         pushes = [command for command in runner.commands if command[:2] == ("docker", "push")]
         promotions = [
             command
@@ -139,7 +142,25 @@ class PublishImagesTests(unittest.TestCase):
             if command[:4] == ("docker", "buildx", "imagetools", "create")
         ]
         self.assertEqual(len(builds), 2)
-        self.assertEqual(len(pushes), 2)
+        self.assertEqual(len(pushes), 0)
+        builder = (
+            "docker", "buildx", "create", "--name", publisher.BUILDER_NAME,
+            "--driver", "docker-container",
+            "--driver-opt", f"image={publisher.BUILDKIT_IMAGE}",
+        )
+        self.assertEqual(runner.commands.count(builder), 1)
+        self.assertLess(runner.commands.index(builder), runner.commands.index(builds[0]))
+        for build in builds:
+            self.assertIn("--push", build)
+            self.assertIn("--pull", build)
+            self.assertIn("--provenance=mode=min", build)
+            self.assertEqual(build[build.index("--platform") + 1], "linux/amd64")
+            self.assertEqual(build[build.index("--builder") + 1], publisher.BUILDER_NAME)
+            self.assertEqual(build[build.index("--build-arg") + 1], f"TYRION_REVISION={SHA}")
+            self.assertNotIn("--load", build)
+        self.assertEqual(
+            runner.commands[-2], ("docker", "buildx", "rm", publisher.BUILDER_NAME)
+        )
         self.assertEqual(len(promotions), 4)
         self.assertTrue(all("--prefer-index=false" in command for command in promotions))
         expected_references = {
@@ -157,8 +178,8 @@ class PublishImagesTests(unittest.TestCase):
             },
         }
         published_references = {image: set() for image in expected_references}
-        for push in pushes:
-            reference = push[2]
+        for build in builds:
+            reference = build[build.index("--tag") + 1]
             image = (
                 publisher.BRIDGE_IMAGE
                 if reference.startswith(publisher.BRIDGE_IMAGE)
@@ -180,7 +201,7 @@ class PublishImagesTests(unittest.TestCase):
             )
         self.assertEqual(published_references, expected_references)
         self.assertLess(
-            max(runner.commands.index(command) for command in pushes),
+            max(runner.commands.index(command) for command in builds),
             min(runner.commands.index(command) for command in promotions),
         )
         self.assertEqual(runner.commands[-1], ("docker", "logout", "ghcr.io"))
@@ -231,7 +252,8 @@ class PublishImagesTests(unittest.TestCase):
 
         self.assertEqual(result.bridge_digest, BRIDGE_DIGEST)
         builds = [
-            command for command in runner.commands if command[:2] == ("docker", "build")
+            command for command in runner.commands
+            if command[:3] == ("docker", "buildx", "build")
         ]
         self.assertEqual(len(builds), 1)
         self.assertIn("triage-app/Dockerfile", builds[0])
@@ -251,7 +273,10 @@ class PublishImagesTests(unittest.TestCase):
 
         self.assertTrue(result.promoted)
         self.assertFalse(
-            any(command[:2] == ("docker", "build") for command in runner.commands)
+            any(command[:3] == ("docker", "buildx", "build") for command in runner.commands)
+        )
+        self.assertFalse(
+            any(command[:3] == ("docker", "buildx", "create") for command in runner.commands)
         )
 
     def test_existing_commit_tag_requires_matching_oci_revision(self) -> None:
@@ -265,8 +290,54 @@ class PublishImagesTests(unittest.TestCase):
             publisher.publish(workflow_environment(), runner)
 
         self.assertFalse(
-            any(command[:2] == ("docker", "build") for command in runner.commands)
+            any(command[:3] == ("docker", "buildx", "build") for command in runner.commands)
         )
+
+    def test_build_failure_cleans_up_without_promoting(self) -> None:
+        class FailedBuildRunner(FakeRunner):
+            def __call__(self, command: Sequence[str], **kwargs: object) -> publisher.CommandResult:
+                if tuple(command[:3]) == ("docker", "buildx", "build"):
+                    raise publisher.subprocess.CalledProcessError(1, list(command))
+                return super().__call__(command, **kwargs)
+
+        runner = FailedBuildRunner()
+        with self.assertRaises(publisher.subprocess.CalledProcessError):
+            publisher.publish(workflow_environment(), runner)
+
+        self.assertEqual(runner.commands[-2:], [
+            ("docker", "buildx", "rm", publisher.BUILDER_NAME),
+            ("docker", "logout", "ghcr.io"),
+        ])
+        self.assertFalse(any(
+            command[:4] == ("docker", "buildx", "imagetools", "create")
+            for command in runner.commands
+        ))
+
+    def test_newly_published_tag_requires_matching_revision_before_promotion(self) -> None:
+        runner = FakeRunner(existing_revision=NEWER_SHA)
+        with self.assertRaisesRegex(publisher.PublicationError, "does not match"):
+            publisher.publish(workflow_environment(), runner)
+        self.assertFalse(any(
+            command[:4] == ("docker", "buildx", "imagetools", "create")
+            for command in runner.commands
+        ))
+        self.assertEqual(runner.commands[-1], ("docker", "logout", "ghcr.io"))
+
+    def test_successful_export_with_missing_registry_tag_fails(self) -> None:
+        class MissingExportRunner(FakeRunner):
+            def __call__(self, command: Sequence[str], **kwargs: object) -> publisher.CommandResult:
+                result = super().__call__(command, **kwargs)
+                if tuple(command[:3]) == ("docker", "buildx", "build"):
+                    self.pushed.clear()
+                return result
+
+        runner = MissingExportRunner()
+        with self.assertRaisesRegex(publisher.PublicationError, "missing from the registry"):
+            publisher.publish(workflow_environment(), runner)
+        self.assertFalse(any(
+            command[:4] == ("docker", "buildx", "imagetools", "create")
+            for command in runner.commands
+        ))
 
     def test_unexpected_tag_lookup_failure_is_fail_closed(self) -> None:
         class FailedLookupRunner(FakeRunner):
