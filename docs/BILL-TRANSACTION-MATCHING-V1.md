@@ -84,17 +84,17 @@ raw upstream Monarch response shapes.
         {
           "kind": "amount",
           "strength": "exact",
-          "contributionBasisPoints": 5500
+          "contributionBasisPoints": 4000
         },
         {
           "kind": "date",
           "strength": "exact",
-          "contributionBasisPoints": 2500
+          "contributionBasisPoints": 2000
         },
         {
           "kind": "payee",
           "strength": "exact",
-          "contributionBasisPoints": 1500
+          "contributionBasisPoints": 3500
         },
         {
           "kind": "account",
@@ -128,14 +128,25 @@ The score is the sum of four documented signals and is capped at 10000 basis poi
 
 | Signal | Maximum | Rule |
 | --- | ---: | --- |
-| Amount | 5500 | Exact absolute outflow amount receives full credit; values within tolerance decay linearly. |
-| Date | 2500 | Exact due date receives full credit; dates inside the requested window decay linearly. |
-| Payee | 1500 | Exact nonempty normalized token set receives full credit; otherwise weighted token-set overlap gives partial credit to conservative prefix abbreviations and single-character typos. |
+| Amount | 4000 | Exact absolute outflow amount receives full credit; values within tolerance decay linearly. |
+| Date | 2000 | Exact due date receives full credit; dates inside the requested window decay linearly, equally before and after the date. Outside the window receives no credit. |
+| Payee | 3500 | Exact nonempty normalized token set receives full credit; otherwise weighted token-set overlap gives partial credit to conservative prefix abbreviations and single-character typos. |
 | Account | 500 | Exact account receives full credit. When no account is supplied, the signal is `notProvided` and neutral full credit prevents missing optional input from lowering every candidate. |
 
 Confidence is `high` at 9000 or above, `medium` at 7000 through 8999, and `low`
 below 7000. Signal `strength` is `exact`, `strong` (at least 70% of that signal),
 `partial`, `none`, or `notProvided`.
+
+Amount and payee each have greater maximum weight than date. Date corroborates
+those signals: with no amount or payee contribution, even an exact date cannot
+reach the decision threshold. Exact amount and payee can still qualify outside
+the date window. This additive ranking does not guarantee that every small change
+in amount or payee outweighs every date difference.
+
+The contract shape and thresholds are unchanged, but these weights change candidate
+scores, ordering, confidence, ambiguity and match/payment statuses for both v1 and
+v2. Consumers should not compare stored scores across scoring changes as if they
+were produced by the same weights.
 
 Payee normalization lowercases, removes decomposed Latin combining marks, separates
 characters other than letters, marks, and digits, and compares unique sorted
