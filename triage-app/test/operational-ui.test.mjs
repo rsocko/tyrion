@@ -3882,10 +3882,42 @@ test("bill matching capabilities require server authentication and advertise v3"
   const response = await fetch(url, { headers: insightHeaders({ Host: undefined }) });
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("cache-control"), "no-store");
-  assert.deepEqual(await response.json(), { contractVersion: "1.0", billMatchVersions: ["1.0", "2.0", "3.0"] });
+  assert.deepEqual(await response.json(), { contractVersion: "1.0", billMatchVersions: ["1.0", "2.0", "3.0"], unmappedSearchSupported: true });
   assert.equal(receivedRequests.length, before);
   const query = await fetch(`${url}?unexpected=1`, { headers: insightHeaders({ Host: undefined }) });
   assert.equal(query.status, 422);
+});
+
+test("bill matching v3 supports unmapped check and discovery but rejects unscoped reviewed refs", async () => {
+  bridgeAccounts.push({
+    id: "account-invented-checking", displayName: "Invented Checking",
+    type: "checking", mask: null, institution: null, currentBalance: 0, isActive: true,
+  });
+  const url = `${uiUrl}/api/connector/v1/bill-matches`;
+  const request = {
+    contractVersion: "3.0", requestRef: "request-invented", billRef: "bill-invented",
+    payee: "Invented Utility Company", expectedAmountMinor: 12345, currency: "USD",
+    dueDate: "2026-08-15", accountScope: "configuredEligible",
+  };
+  for (const mode of ["check", "discovery"]) {
+    const response = await fetch(url, {
+      method: "POST", headers: insightHeaders({ Host: undefined }),
+      body: JSON.stringify({ ...request, ...(mode === "discovery" ? { reviewedPayeeRefs: [] } : {}), search: { mode } }),
+    });
+    assert.equal(response.status, 200);
+    const result = await response.json();
+    assert.ok(result.candidates.length > 0);
+    assert.equal(result.candidates[0].payeeRef, null);
+    assert.equal(result.candidates[0].reviewedPayeeMatch, false);
+  }
+  const before = receivedRequests.length;
+  const response = await fetch(url, {
+    method: "POST", headers: insightHeaders({ Host: undefined }),
+    body: JSON.stringify({ ...request, reviewedPayeeRefs: [`payee-v1_${"a".repeat(43)}`], search: { mode: "check" } }),
+  });
+  assert.equal(response.status, 400);
+  assert.equal((await response.json()).error.code, "invalid_request");
+  assert.equal(receivedRequests.length, before);
 });
 
 test("bill matching v3 discovers earlier candidates and excludes dismissed transactions", async () => {

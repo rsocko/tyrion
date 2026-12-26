@@ -8,7 +8,7 @@ const { contractVersion: _version, candidateLimit: _limit, ...billFields } = bil
 export const billMatchRequestSchemaV3 = z.strictObject({
   ...billFields,
   contractVersion: z.literal('3.0'),
-  connectorRef: sourceReferenceSchema,
+  connectorRef: sourceReferenceSchema.optional(),
   reviewedPayeeRefs: z.array(payeeRefSchema).max(50).default([]),
   search: z.strictObject({
     mode: z.enum(['check', 'discovery']),
@@ -20,6 +20,9 @@ export const billMatchRequestSchemaV3 = z.strictObject({
     excludedTransactionRefs: z.array(sourceReferenceSchema).max(100).default([]),
   }),
 }).superRefine((value, context) => {
+  if (value.reviewedPayeeRefs.length > 0 && value.connectorRef === undefined) {
+    context.addIssue({ code: 'custom', path: ['connectorRef'], message: 'connectorRef is required for reviewed payee references' });
+  }
   if (!value.dueDate && !value.billDate) {
     context.addIssue({ code: 'custom', path: ['dueDate'], message: 'dueDate or billDate is required' });
   }
@@ -41,7 +44,7 @@ export const billMatchResponseSchemaV3 = z.strictObject({
   advisoryTransactionRef: sourceReferenceSchema.nullable(),
   candidates: z.array(billMatchCandidateSchemaV2.extend({
     rank: z.number().int().min(1).max(50),
-    payeeRef: payeeRefSchema,
+    payeeRef: payeeRefSchema.nullable(),
     reviewedPayeeMatch: z.boolean(),
   })).max(50),
   searchContext: billMatchSearchContextSchemaV2.extend({
