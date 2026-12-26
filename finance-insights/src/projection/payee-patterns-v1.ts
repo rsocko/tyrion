@@ -281,6 +281,17 @@ function derivePayeeRef(
   return `payee-v1_${digest}`;
 }
 
+export function derivePayeePatternRefV1(
+  identityNamespace: Uint8Array,
+  connectorRef: string,
+  merchantName: string
+): string {
+  if (identityNamespace.byteLength < 16) {
+    throw new RangeError('Identity namespaces must contain at least 16 bytes');
+  }
+  return derivePayeeRef(identityNamespace, connectorRef, canonicalPayeeName(merchantName));
+}
+
 function daysBetween(left: string, right: string): number {
   return Math.round(
     (Date.parse(`${right}T00:00:00Z`) - Date.parse(`${left}T00:00:00Z`)) /

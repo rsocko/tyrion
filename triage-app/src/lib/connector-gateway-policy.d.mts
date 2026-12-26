@@ -28,10 +28,18 @@ export type AllowedBillMatchConnectorRequest = {
   acceptsBody: true;
 };
 
+export type AllowedBillMatchCapabilitiesRequest = {
+  allowed: true;
+  target: "bill-match-capabilities";
+  upstreamPath: "/bill-matches";
+  acceptsBody: false;
+};
+
 export type AllowedConnectorRequest =
   | AllowedBridgeConnectorRequest
   | AllowedFinanceInsightConnectorRequest
-  | AllowedBillMatchConnectorRequest;
+  | AllowedBillMatchConnectorRequest
+  | AllowedBillMatchCapabilitiesRequest;
 
 export function authenticateConnectorRequest(
   authorization: string | null,

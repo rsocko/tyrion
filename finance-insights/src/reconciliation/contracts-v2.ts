@@ -24,8 +24,7 @@ export const billMatchReceiptEvidenceSchemaV2 = z.strictObject({
   observedAt: utcTimestampSchema,
 });
 
-export const billMatchRequestSchemaV2 = z
-  .strictObject({
+export const billMatchRequestFieldsV2 = {
     contractVersion: z.literal(BILL_MATCH_CONTRACT_VERSION_V2),
     requestRef: sourceReferenceSchema,
     billRef: sourceReferenceSchema,
@@ -70,7 +69,10 @@ export const billMatchRequestSchemaV2 = z
       .max(BILL_MATCH_MAX_CANDIDATE_LIMIT_V1)
       .default(BILL_MATCH_DEFAULT_CANDIDATE_LIMIT_V1),
     receiptEvidence: billMatchReceiptEvidenceSchemaV2.optional(),
-  })
+};
+
+export const billMatchRequestSchemaV2 = z
+  .strictObject(billMatchRequestFieldsV2)
   .superRefine((value, context) => {
     if (value.dueDate === undefined && value.billDate === undefined) {
       context.addIssue({

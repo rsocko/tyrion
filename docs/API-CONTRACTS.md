@@ -32,7 +32,9 @@ and its strict runtime parsers in `finance-insights/`. It does not change Bridge
 expose a browser route, or accept raw external URLs.
 
 The Tyrion-owned bill reconciliation contract is defined by
-[`BILL-TRANSACTION-MATCHING-V1.md`](./BILL-TRANSACTION-MATCHING-V1.md) and its strict
+[`BILL-TRANSACTION-MATCHING-V1.md`](./BILL-TRANSACTION-MATCHING-V1.md),
+[`BILL-TRANSACTION-MATCHING-V2.md`](./BILL-TRANSACTION-MATCHING-V2.md), and
+[`BILL-TRANSACTION-MATCHING-V3.md`](./BILL-TRANSACTION-MATCHING-V3.md) and their strict
 runtime parsers in `finance-insights/src/reconciliation/`. It consumes only normalized
 bill-derived inputs and normalized Bridge transactions; OWL retains document-extraction
 ownership.

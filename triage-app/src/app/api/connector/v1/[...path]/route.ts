@@ -16,7 +16,7 @@ import {
   composeConnectorHealth,
   MONARCH_CONTRACT_VERSION,
 } from "@/lib/connector-health.mjs";
-import { handleFinanceInsightError } from "@/lib/finance-insight-http";
+import { financeInsightJson, handleFinanceInsightError } from "@/lib/finance-insight-http";
 import {
   readDocumentExpectationSignalsV1,
   readPayeePatternsV1,
@@ -191,7 +191,7 @@ async function proxyConnectorRequest(
     try {
       boundedBody = await readBoundedBody(
         request,
-        MAX_CONNECTOR_REQUEST_BODY_BYTES
+        policy.target === "bill-match" ? 32 * 1024 : MAX_CONNECTOR_REQUEST_BODY_BYTES
       );
     } catch {
       return jsonError(400, "invalid_request", "Request body could not be read");
@@ -201,7 +201,17 @@ async function proxyConnectorRequest(
     try {
       parsed = JSON.parse(new TextDecoder().decode(boundedBody.bytes));
     } catch {
+      if (boundedBody.bytes.byteLength > MAX_CONNECTOR_REQUEST_BODY_BYTES) {
+        return jsonError(413, "payload_too_large", "Request payload is too large");
+      }
       return jsonError(400, "invalid_request", "Request body is invalid JSON");
+    }
+    if (
+      boundedBody.bytes.byteLength > MAX_CONNECTOR_REQUEST_BODY_BYTES &&
+      !(policy.target === "bill-match" && typeof parsed === "object" && parsed !== null &&
+        "contractVersion" in parsed && parsed.contractVersion === "3.0")
+    ) {
+      return jsonError(413, "payload_too_large", "Request payload is too large");
     }
     parsedBody = parsed;
     const mutation =
@@ -239,6 +249,10 @@ async function proxyConnectorRequest(
         "This connector operation does not accept a body"
       );
     }
+  }
+
+  if (policy.target === "bill-match-capabilities") {
+    return financeInsightJson({ contractVersion: "1.0", billMatchVersions: ["1.0", "2.0", "3.0"] });
   }
 
   if (policy.target === "finance-insight") {
