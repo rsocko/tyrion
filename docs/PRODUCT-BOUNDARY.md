@@ -62,7 +62,12 @@ the otherwise private bridge boundary, not a browser or product surface. The gat
 exposes only bounded Bridge v1 health, contract, transaction read/detail/split/category
 mutation, account, category-group, category, tag, recurring, budget, and sync
 operations, plus the read-only Finance Insights document-expectation and payee-pattern
-projections and stateless bill-to-transaction matching for Mission Control/OWL review.
+projections, stateless bill-to-transaction matching for Mission Control/OWL review,
+and explicitly confirmed check-payment merchant and direct attachment write-backs.
+These write-backs use selected posted transactions, snapshot preflight and durable
+operation status; a snapshot is not an upstream atomic compare-and-swap. Paperless
+remains the canonical document store, and uncertain attachment outcomes require
+reconciliation rather than an automatic retry.
 It authenticates every request, rejects browser-originated requests, and does not
 expose auth setup, logout, session state, raw upstream routes, arbitrary passthrough,
 cash flow, OpenAPI/docs, policy, or attribution operations. The raw

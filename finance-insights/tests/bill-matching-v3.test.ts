@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import { derivePayeePatternRefV1, projectPayeePatternsV1 } from '../src/projection/index.js';
-import { parseBillMatchRequestV3, rankBillMatchCandidatesV3, type BillMatchTransactionV2 } from '../src/reconciliation/index.js';
+import {
+  extractCheckNumberIndicatorV4,
+  parseBillMatchRequestV3,
+  parseBillMatchRequestV4,
+  parseBillMatchResponseV4,
+  rankBillMatchCandidatesV3,
+  rankBillMatchCandidatesV4,
+  type BillMatchTransactionV2,
+} from '../src/reconciliation/index.js';
 
 const namespace = Buffer.from('invented-payee-pattern-identity-namespace-v1');
 const connectorRef = 'connector-invented';
@@ -15,6 +23,7 @@ const input = {
   currency: 'USD', dueDate: '2026-08-15', accountScope: 'configuredEligible',
   search: { mode: 'check' },
 };
+const inputV4 = { ...input, contractVersion: '4.0' };
 const transaction = (ref: string, merchantName: string, amountMinor = -10000): BillMatchTransactionV2 => ({
   transactionRef: ref, occurredOn: '2026-08-15', amountMinor, merchantName, payee: merchantName,
   accountRef: 'account-invented', accountDisplayName: 'Invented Account', accountLastFour: null, pending: false,
@@ -76,5 +85,69 @@ describe('bill matching v3', () => {
     expect(() => parseBillMatchRequestV3({ ...input, search: { mode: 'discovery', candidateLimit: 51 } })).toThrow();
     expect(() => parseBillMatchRequestV3({ ...input, search: { mode: 'discovery', excludedTransactionRefs: Array(101).fill('x') } })).toThrow();
     expect(() => parseBillMatchRequestV3({ ...input, reviewedPayeeRefs: ['not-a-payee-ref'] })).toThrow();
+  });
+
+  it('adds only a conservative descriptor-derived check indicator in v4', () => {
+    expect(extractCheckNumberIndicatorV4([{ text: 'PAYMENT CHECK # 000123' }])).toBe('000123');
+    for (const text of [
+      'CHECKING ACCOUNT 123',
+      'CHECK # 123 and CHECK # 456',
+      'CHECK # 1234567890123',
+      'CHECK # 123-456',
+      'CHECK # ABC',
+    ]) {
+      expect(extractCheckNumberIndicatorV4([{ text }])).toBeNull();
+    }
+    expect(extractCheckNumberIndicatorV4([
+      { text: 'CHECK # 123' },
+      { text: 'CHECK NO. 123' },
+    ])).toBe('123');
+    expect(extractCheckNumberIndicatorV4([
+      { text: 'CHECK # 123' },
+      { text: 'CHECK NO. 456' },
+    ])).toBeNull();
+    expect(extractCheckNumberIndicatorV4([
+      { text: 'CHECK # 123' },
+      { text: 'OTHER' },
+      { text: 'OTHER' },
+    ])).toBeNull();
+    expect(() => parseBillMatchRequestV4({
+      ...inputV4,
+      unnegotiatedField: true,
+    })).toThrow();
+
+    const request = parseBillMatchRequestV4(inputV4);
+    const descriptorTransaction = {
+      ...transaction('txn-with-check', 'Invented Correspondent'),
+      statementDescriptors: [{ text: 'BANK CHECK # 000123' }],
+    };
+    const result = rankBillMatchCandidatesV4(
+      request,
+      [descriptorTransaction],
+      context,
+      namespace
+    ).response;
+    expect(result.contractVersion).toBe('4.0');
+    expect(result.candidates[0]?.checkNumberIndicator).toBe('000123');
+
+    const withoutDescriptor = rankBillMatchCandidatesV4(
+      request,
+      [transaction('txn-without-check', 'Invented Correspondent')],
+      context,
+      namespace
+    ).response;
+    expect(withoutDescriptor.candidates[0]?.checkNumberIndicator).toBeNull();
+    const responseWithoutIndicator = structuredClone(withoutDescriptor);
+    const candidateWithoutIndicator = responseWithoutIndicator.candidates[0];
+    if (candidateWithoutIndicator) delete candidateWithoutIndicator.checkNumberIndicator;
+    expect(() => parseBillMatchResponseV4(responseWithoutIndicator)).toThrow();
+
+    const v3 = rankBillMatchCandidatesV3(
+      parseBillMatchRequestV3(input),
+      [descriptorTransaction],
+      context,
+      namespace
+    ).response;
+    expect(v3.candidates[0]).not.toHaveProperty('checkNumberIndicator');
   });
 });

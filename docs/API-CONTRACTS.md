@@ -167,7 +167,19 @@ Insights projection:
 | `GET` | `/document-expectation-signals` | No query or body; latest promoted snapshot across connector scope; read gate and 12 MiB projection bound |
 | `GET` | `/document-expectation-signals/{sourceGeneration}?connectorRef={connectorRef}` | One required connector reference; no body; read gate and 12 MiB projection bound |
 | `GET` | `/payee-patterns/{sourceGeneration}?connectorRef={connectorRef}` | One required connector reference; immutable privacy-safe transaction/recurring evidence; no body; read gate and 12 MiB projection bound |
-| `POST` | `/bill-matches` | Strict Bill Matching v1 or v2 JSON; 1 KiB request; v2 searches every normalized Bridge account except optional Tyrion policy exclusions, reads at most 100 rows per account, and returns at most 10 decision-grade candidates without account IDs |
+| `GET` | `/bill-matches` | Discover supported matching versions; no query or body |
+| `POST` | `/bill-matches` | Strict versioned Bill Matching JSON; v1/v2 limited to 1 KiB and v3/v4 to 32 KiB. See [v3/v4](BILL-TRANSACTION-MATCHING-V3.md). |
+| `GET` | `/check-writebacks/transactions/{transactionRef}` | Current posted transaction snapshot; configured account eligibility required |
+| `POST` | `/check-writebacks/operations/{operationId}` | Individually confirmed payee or direct attachment action; 2 MiB decoded file limit |
+| `GET` | `/check-writebacks/operations/{operationId}` | Durable status for the original operation |
+| `POST` | `/check-writebacks/operations/{operationId}/reconcile` | Explicit operator assertion after an unknown outcome |
+
+Check write-back requests, response states, replay rules, and reconciliation
+are specified in [Monarch integration validation](MONARCH-INTEGRATION-VALIDATION.md#versioned-check-writebacks).
+Gateway operation IDs are canonical lowercase UUIDs. The gateway rechecks the
+configured eligible-account policy; Bridge snapshot guards are not atomic CAS.
+An ambiguous gateway response is `502 writeback_outcome_unknown`: preserve the
+operation ID and inspect its status, rather than automatically retrying.
 
 Unknown routes, methods, parameters, duplicate singleton parameters, malformed values,
 and request bodies on bodyless operations fail before a bridge call. `/auth/*`,

@@ -35,6 +35,88 @@ class ApiModel(BaseModel):
     )
 
 
+class CheckWritebackModel(ApiModel):
+    model_config = ConfigDict(
+        alias_generator=_camel, populate_by_name=False, serialize_by_alias=True,
+        extra="forbid", strict=True,
+    )
+
+
+class CheckPayeeAction(CheckWritebackModel):
+    type: Literal["payee"]
+    confirmed: Literal[True]
+    merchant_name: str = Field(min_length=1, max_length=120)
+
+    @field_validator("confirmed", mode="before")
+    @classmethod
+    def explicit_confirmation(cls, value):
+        if value is not True:
+            raise ValueError("Explicit confirmation required")
+        return value
+
+    @field_validator("merchant_name")
+    @classmethod
+    def safe_name(cls, value: str) -> str:
+        if not value.strip() or any(ord(c) < 32 or ord(c) == 127 for c in value):
+            raise ValueError("Invalid merchant name")
+        return " ".join(value.split())
+
+
+class CheckAttachmentAction(CheckWritebackModel):
+    type: Literal["attachment"]
+    confirmed: Literal[True]
+    content_type: Literal["application/pdf", "image/png", "image/jpeg"]
+    content_base64: str = Field(min_length=1, max_length=2796204)
+
+    @field_validator("confirmed", mode="before")
+    @classmethod
+    def explicit_confirmation(cls, value):
+        if value is not True:
+            raise ValueError("Explicit confirmation required")
+        return value
+
+
+class CheckWritebackRequest(CheckWritebackModel):
+    contract_version: Literal["1.0"]
+    transaction_ref: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
+    snapshot_token: str = Field(pattern=r"^[a-f0-9]{64}$")
+    action: CheckPayeeAction | CheckAttachmentAction = Field(discriminator="type")
+
+
+class CheckReconcileRequest(CheckWritebackModel):
+    contract_version: Literal["1.0"]
+    confirmed: Literal[True]
+    outcome: Literal["attached", "not_attached", "applied", "not_applied"]
+
+    @field_validator("confirmed", mode="before")
+    @classmethod
+    def explicit_confirmation(cls, value):
+        if value is not True:
+            raise ValueError("Explicit confirmation required")
+        return value
+
+
+class CheckTransactionResponse(ApiModel):
+    contract_version: Literal["1.0"] = "1.0"
+    transaction_ref: str
+    snapshot_token: str
+    account_ref: str
+    transaction_date: date
+    amount_minor: int
+    payee: str
+    attachment_count: int
+    eligible: bool
+
+
+class CheckOperationResponse(ApiModel):
+    contract_version: Literal["1.0"] = "1.0"
+    operation_id: str
+    type: Literal["payee", "attachment"]
+    status: Literal["unchanged", "succeeded", "unknown"]
+    reconciliation_outcome: Optional[Literal["attached", "not_attached", "applied", "not_applied"]] = None
+    reconciliation_basis: Optional[Literal["operator_asserted"]] = None
+
+
 class ContractResponse(ApiModel):
     contract_version: str = CONTRACT_VERSION
 

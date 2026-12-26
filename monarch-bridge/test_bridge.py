@@ -702,6 +702,10 @@ async def test_openapi_json(client):
         "/receipts/{receipt_id}/content",
         "/receipts/{receipt_id}/attachments/{attachment_id}/content",
         "/receipts/{receipt_id}/match",
+        "/check-writebacks/transactions/{transaction_ref}",
+        "/check-writebacks/operations/{operation_id}",
+        "/check-writebacks/operations/{operation_id}/replay",
+        "/check-writebacks/operations/{operation_id}/reconcile",
     }
     assert set(schema["paths"]) == public_paths
     assert not any(

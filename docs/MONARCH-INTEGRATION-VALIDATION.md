@@ -1,5 +1,87 @@
 # Monarch Integration Validation
 
+## Versioned check writebacks
+
+The private Bridge check-writeback API requires the service token even on loopback.
+`GET /check-writebacks/transactions/{transactionRef}` returns `contractVersion: "1.0"`,
+`transactionRef`, `snapshotToken`, `accountRef`, `transactionDate`, signed
+`amountMinor`, `payee`, `attachmentCount`, and `eligible`. Pending, malformed, missing,
+or inconsistent upstream identity fails closed. `eligible` only means a posted
+outgoing transaction; household account eligibility remains the gateway's job.
+The opaque snapshot covers the exact transaction, account, date, amount, payee,
+pending state and attachment identities. The Bridge re-reads those values immediately
+before mutation. **This is not upstream compare-and-swap**: another actor can change
+Monarch between the read and write.
+
+`POST /check-writebacks/operations/{operationId}` accepts `contractVersion: "1.0"`,
+`transactionRef`, `snapshotToken`, and exactly one explicitly confirmed action:
+`{type:"payee", confirmed:true, merchantName}` or
+`{type:"attachment", confirmed:true, contentType, contentBase64}`. Only canonical
+base64 PDF, PNG, and JPEG with matching signatures and at most 2 MiB decoded are
+accepted. The filename is server-generated. An unchanged payee does not call Monarch.
+Attachment writes use the direct transaction attachment adapter, not the receipt
+inbox. Acknowledgment plus a matching fresh read is required for `succeeded`.
+
+The operation POST and `GET /check-writebacks/operations/{operationId}` return HTTP
+200 with `contractVersion`, `operationId`, `type`, `status` (`unchanged`, `succeeded`,
+or `unknown`), `reconciliationOutcome` (null, `attached`, `not_attached`,
+`applied`, or `not_applied`), and
+`reconciliationBasis` (null or `operator_asserted`). `unknown` includes an in-flight
+claim, a crash, an ambiguous mutation, or failed verification. It is not a failure
+that permits an automatic retry. An identical request replays the durable result;
+different content under the same ID conflicts. No private transaction reference,
+payee, document bytes, filename, or signed URL is stored in the journal.
+For a recorded operation, the gateway can replay without rechecking the current
+account policy only when the Bridge advertises `X-Check-Replay-Only-Supported: 1`
+on the status response. It then sends the request to the internal
+`POST /check-writebacks/operations/{operationId}/replay` route: the Bridge checks the
+fingerprint under its lease and cannot create or mutate an operation if its journal
+record has disappeared. The distinct route also fails safely on an older replica.
+Without that capability, the gateway falls back to its normal account preflight.
+
+For an already-known operation, the private gateway can send the same request body
+to `POST /check-writebacks/operations/{operationId}/replay`. Under the same exclusive
+writeback lease, a matching fingerprint returns the stored result, a different
+fingerprint returns `409 operation_conflict`, and an absent operation returns
+`404 operation_not_found` without reading a transaction, claiming, or mutating.
+The retired `X-Check-Replay-Only` request header is rejected. A successful
+operation-status GET retains `X-Check-Replay-Only-Supported: 1`. During mixed-version
+deployment, an older replica without the distinct replay route can return 404 even
+when the operation exists; treat that as unavailable, never as permission to write.
+Request-body validation and service authentication still apply.
+
+For an unknown operation, an operator can independently inspect Monarch and then
+send `POST /check-writebacks/operations/{operationId}/reconcile` with
+`{contractVersion:"1.0", confirmed:true, outcome:...}`. For attachment operations,
+the outcome must be `attached` or `not_attached`; for payee operations it must be
+`applied` or `not_applied`. A mismatched outcome returns `reconciliation_conflict`.
+The recorded result is **operator asserted**, never independently verified. An
+assertion is immutable; only `not_attached` permits another attachment attempt for
+that transaction. An unknown payee blocks further payee attempts until either payee
+outcome is asserted. Any later attempt still requires a new operation ID, explicit
+confirmation, and a snapshot matching a fresh server read. The original operation stays `unknown`,
+and its assertion and replay remain immutable. Preserve the journal and its key across
+restarts, upgrades and restores: losing or rolling it back destroys replay guarantees.
+The restricted journal and its lock must remain in the Bridge's external session
+directory, never a Git checkout. Reverse proxies and process managers must also
+disable request-path/body logging for these routes.
+
+Errors use the existing Bridge `contractVersion: "1.1"` error envelope and response
+header: 400 `invalid_request` for invalid Content-Length; 401
+`bridge_auth_required`; 404 `transaction_not_found` or
+`operation_not_found`; 409 `transaction_ineligible`, `snapshot_mismatch`,
+`operation_conflict`, `attachment_unresolved`, `payee_unresolved`, `writeback_busy`, or
+`reconciliation_conflict`; 413 `payload_too_large`; 422 `invalid_request` or
+`invalid_attachment`; 502 `snapshot_unavailable`; and 503 `journal_unavailable`.
+Existing session setup errors also apply. Responses and exceptions contain no raw
+upstream errors. Demo mutations are process-local; only the journal is durable.
+
+Synthetic tests cover guards, token authentication before streamed body consumption,
+payload validation, direct-adapter calls, replay, uncertain outcomes, and operator
+assertions. The existing controlled receipt adapter matrix established direct upload
+feasibility; these new routes and their cross-process crash behavior have **not** been
+validated against live Monarch. No new live test is authorized by this change.
+
 ## Durable attribution tag write-back
 
 The protected v2 attribution records/actions/projection routes now use Tyrion-owned

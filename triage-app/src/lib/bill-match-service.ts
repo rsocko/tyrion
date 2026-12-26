@@ -3,9 +3,13 @@ import {
   parseBillMatchRequestV1,
   parseBillMatchRequestV2,
   parseBillMatchRequestV3,
+  parseBillMatchRequestV4,
   rankBillMatchCandidatesV1,
   rankBillMatchCandidatesV2,
   rankBillMatchCandidatesV3,
+  rankBillMatchCandidatesV4,
+  type BillMatchRequestV3,
+  type BillMatchRequestV4,
   type BillMatchTransactionV2,
 } from "@rsocko/tyrion-finance-insights";
 import { FinanceInsightContractValidationError } from "@rsocko/tyrion-finance-insights";
@@ -57,6 +61,9 @@ export async function matchBillToTransactionsV1(
   if (plainObject(body) && body.contractVersion === "3.0") {
     return matchBillToTransactionsV3(body, bridgeBaseUrl, bridgeToken);
   }
+  if (plainObject(body) && body.contractVersion === "4.0") {
+    return matchBillToTransactionsV4(body, bridgeBaseUrl, bridgeToken);
+  }
   return matchBillToTransactionsLegacyV1(body, bridgeBaseUrl, bridgeToken);
 }
 
@@ -65,7 +72,24 @@ async function matchBillToTransactionsV3(
   bridgeBaseUrl: URL,
   bridgeToken: string
 ): Promise<NextResponse> {
-  const input = parseBillMatchRequestV3(body);
+  return matchBillToTransactionsVersioned(body, bridgeBaseUrl, bridgeToken, false);
+}
+
+async function matchBillToTransactionsV4(
+  body: unknown,
+  bridgeBaseUrl: URL,
+  bridgeToken: string
+): Promise<NextResponse> {
+  return matchBillToTransactionsVersioned(body, bridgeBaseUrl, bridgeToken, true);
+}
+
+async function matchBillToTransactionsVersioned(
+  body: unknown,
+  bridgeBaseUrl: URL,
+  bridgeToken: string,
+  version4: boolean
+): Promise<NextResponse> {
+  const input = version4 ? parseBillMatchRequestV4(body) : parseBillMatchRequestV3(body);
   const runtime = await getFinanceInsightRuntime();
   const policy = await readHouseholdCurrency();
   if (policy instanceof NextResponse) return policy;
@@ -101,12 +125,13 @@ async function matchBillToTransactionsV3(
   const budget = { remaining: MAX_TRANSACTION_QUERY_CALLS, exhausted: searchLimitExceeded };
   const transactions = new Map<string, BillMatchTransactionV2>();
   const sourceAsOf: string[] = [];
-  const makeRank = (windowEnd: string) => rankBillMatchCandidatesV3(
-    input,
-    [...transactions.values()],
-    createSearchContext(anchor, start, windowEnd, input.dateWindowDays, sourceAsOf, searchedAt, eligibleAccounts.length, transactions.size),
-    runtime.identityNamespace
-  );
+  const makeRank = (windowEnd: string) => {
+    const candidates = [...transactions.values()];
+    const context = createSearchContext(anchor, start, windowEnd, input.dateWindowDays, sourceAsOf, searchedAt, eligibleAccounts.length, transactions.size);
+    return version4
+      ? rankBillMatchCandidatesV4(input as BillMatchRequestV4, candidates, context, runtime.identityNamespace)
+      : rankBillMatchCandidatesV3(input as BillMatchRequestV3, candidates, context, runtime.identityNamespace);
+  };
   try {
     const error = await searchTransactionWindows(primaryChunks, eligibleAccounts, bridgeBaseUrl, bridgeToken, searchAmount, searchTolerance, controller, transactions, sourceAsOf, budget);
     if (error) return error;
@@ -748,6 +773,7 @@ function parseBridgeTransactions(
       amountMinor,
       merchantName: candidate.merchant.name,
       payee: candidate.merchant.name,
+      statementDescriptors: parseBridgeStatementDescriptors(candidate.statementDescriptors),
       accountRef: candidate.account.id,
       accountDisplayName:
         typeof displayName === "string" && validDisplay(displayName, 120)
@@ -766,6 +792,22 @@ function parseBridgeTransactions(
       value.page.nextCursor !== null,
     sourceAsOf: normalizedSourceAsOf || "1970-01-01T00:00:00.000Z",
   };
+}
+
+function parseBridgeStatementDescriptors(value: unknown): { text: string }[] {
+  if (!Array.isArray(value) || value.length > 2) return [];
+  const descriptors: { text: string }[] = [];
+  for (const descriptor of value) {
+    if (
+      !plainObject(descriptor) ||
+      typeof descriptor.text !== "string" ||
+      new TextEncoder().encode(descriptor.text).byteLength > 2_048
+    ) {
+      return [];
+    }
+    descriptors.push({ text: descriptor.text });
+  }
+  return descriptors;
 }
 
 function shiftDate(value: string, days: number): string {

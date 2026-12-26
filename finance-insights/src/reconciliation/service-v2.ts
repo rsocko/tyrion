@@ -14,6 +14,7 @@ export interface BillMatchTransactionV2 extends BillMatchTransactionV1 {
   payee: string;
   accountDisplayName: string;
   accountLastFour: string | null;
+  statementDescriptors?: readonly { text: string }[];
 }
 
 export function rankBillMatchCandidatesV2(
