@@ -171,7 +171,7 @@ heuristic, not proof of identity or payment.
 | 503 | `bill_match_source_unavailable` | Bridge transaction lookup failed or was unavailable. |
 | 503 | `bill_match_configuration_unavailable` | Tyrion could not resolve the authoritative household currency. |
 | 422 | `bill_currency_mismatch` | Bill currency differs from the configured household currency. |
-| 422 | `bill_match_query_too_broad` | More than 100 candidate transactions matched the derived lookup; narrow the date, amount tolerance, or account. |
+| 422 | `bill_match_query_too_broad` | Complete retrieval exhausted the 128-call request budget or a single-day window remained saturated; narrow the date, amount tolerance, or account. Multi-day saturated windows are subdivided before failing. |
 
 Failures are sanitized and never include the Bridge response body, exception text,
 authorization value, request body, session path, or transaction details.

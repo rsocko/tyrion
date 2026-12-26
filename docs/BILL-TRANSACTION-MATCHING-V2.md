@@ -79,6 +79,14 @@ only the latest observable bound and never shifts the primary start forward.
 Expansion is limited to ten additional chunks per request; a still-inconclusive
 search that would require more history fails closed as `bill_match_query_too_broad`
 instead of returning a false no-match or issuing unbounded requests.
+Saturated account/date windows, including Bridge's
+`400 transaction_query_too_broad` normalized-filter scan cap, are subdivided
+into disjoint inclusive date halves and retried. Only complete leaves contribute
+candidates. Across accounts, chunks, and retries, at most 128 transaction calls
+share the existing 30-second deadline. Saturation on a single day or exhaustion
+of that work budget retains the legacy `422 bill_match_query_too_broad` error;
+no partial results are returned. V1 uses the same complete-window retrieval.
+Actual upstream failures remain unavailable, not successful no-match responses.
 `reference` is bounded caller context and is not a ranking signal. Amount, currency,
 tolerance, and candidate limits use the v1 bounds.
 

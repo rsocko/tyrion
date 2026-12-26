@@ -22,6 +22,7 @@ import { getPolicyRuntime } from "@/lib/policy-runtime";
 const BRIDGE_TIMEOUT_MS = 30_000;
 const MAX_BRIDGE_RESPONSE_BYTES = 512 * 1024;
 const ACCOUNT_QUERY_CONCURRENCY = 8;
+const MAX_TRANSACTION_QUERY_CALLS = 128;
 const MAX_BRIDGE_QUERY_SPAN_DAYS = 365;
 const MAX_EXPANSION_CHUNKS = 10;
 const POST_DUE_SEARCH_BUFFER_DAYS = 30;
@@ -32,11 +33,17 @@ interface BridgeTransactionSource {
   transactions: BillMatchTransactionV2[];
   incomplete: boolean;
   sourceAsOf: string;
+  total: number | null;
 }
 
 interface TransactionSearchWindow {
   start: string;
   end: string;
+}
+
+interface TransactionSearchBudget {
+  remaining: number;
+  exhausted: () => NextResponse;
 }
 
 export async function matchBillToTransactionsV1(
@@ -91,6 +98,7 @@ async function matchBillToTransactionsV3(
     : [];
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), BRIDGE_TIMEOUT_MS);
+  const budget = { remaining: MAX_TRANSACTION_QUERY_CALLS, exhausted: searchLimitExceeded };
   const transactions = new Map<string, BillMatchTransactionV2>();
   const sourceAsOf: string[] = [];
   const makeRank = (windowEnd: string) => rankBillMatchCandidatesV3(
@@ -100,12 +108,12 @@ async function matchBillToTransactionsV3(
     runtime.identityNamespace
   );
   try {
-    const error = await searchTransactionWindows(primaryChunks, eligibleAccounts, bridgeBaseUrl, bridgeToken, searchAmount, searchTolerance, controller, transactions, sourceAsOf);
+    const error = await searchTransactionWindows(primaryChunks, eligibleAccounts, bridgeBaseUrl, bridgeToken, searchAmount, searchTolerance, controller, transactions, sourceAsOf, budget);
     if (error) return error;
     let ranked = makeRank(primaryEnd);
     for (const window of expansion) {
       if (ranked.decisive) break;
-      const error = await searchTransactionWindows([window], eligibleAccounts, bridgeBaseUrl, bridgeToken, searchAmount, searchTolerance, controller, transactions, sourceAsOf);
+      const error = await searchTransactionWindows([window], eligibleAccounts, bridgeBaseUrl, bridgeToken, searchAmount, searchTolerance, controller, transactions, sourceAsOf, budget);
       if (error) return error;
       ranked = makeRank(window.end);
     }
@@ -135,17 +143,18 @@ async function matchBillToTransactionsLegacyV1(
     tolerance,
     input.accountRef
   );
-  const source = await fetchBridgeTransactions(
-    bridgeBaseUrl,
-    bridgeToken,
-    query,
-    false
-  );
-  if (source instanceof NextResponse) return source;
-  if (source.incomplete) return queryTooBroad();
-  return financeInsightJson(
-    rankBillMatchCandidatesV1(input, source.transactions)
-  );
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), BRIDGE_TIMEOUT_MS);
+  try {
+    const source = await fetchCompleteBridgeTransactions(
+      bridgeBaseUrl, bridgeToken, query, false, controller.signal,
+      { remaining: MAX_TRANSACTION_QUERY_CALLS, exhausted: queryTooBroad }
+    );
+    if (source instanceof NextResponse) return source;
+    return financeInsightJson(rankBillMatchCandidatesV1(input, source.transactions));
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 async function matchBillToTransactionsV2(
@@ -189,6 +198,7 @@ async function matchBillToTransactionsV2(
   const expansionTruncated =
     expansionChunks.length < allExpansionChunks.length;
   const queryController = new AbortController();
+  const budget = { remaining: MAX_TRANSACTION_QUERY_CALLS, exhausted: queryTooBroad };
   const queryTimeout = setTimeout(
     () => queryController.abort(),
     BRIDGE_TIMEOUT_MS
@@ -206,7 +216,8 @@ async function matchBillToTransactionsV2(
       tolerance,
       queryController,
       transactionsByRef,
-      sourceAsOfValues
+      sourceAsOfValues,
+      budget
     );
     if (primaryError) return primaryError;
 
@@ -235,7 +246,8 @@ async function matchBillToTransactionsV2(
         tolerance,
         queryController,
         transactionsByRef,
-        sourceAsOfValues
+        sourceAsOfValues,
+        budget
       );
       if (expansionError) return expansionError;
       searchedWindowEnd = expansionChunk.end;
@@ -272,7 +284,8 @@ async function searchTransactionWindows(
   tolerance: number,
   queryController: AbortController,
   transactionsByRef: Map<string, BillMatchTransactionV2>,
-  sourceAsOfValues: string[]
+  sourceAsOfValues: string[],
+  budget: TransactionSearchBudget
 ): Promise<NextResponse | null> {
   for (const window of windows) {
     const sourceResults = await mapWithConcurrency(
@@ -280,7 +293,7 @@ async function searchTransactionWindows(
       ACCOUNT_QUERY_CONCURRENCY,
       async (accountRef) => ({
         accountRef,
-        source: await fetchBridgeTransactions(
+        source: await fetchCompleteBridgeTransactions(
           bridgeBaseUrl,
           bridgeToken,
           createTransactionQueryForWindow(
@@ -291,7 +304,8 @@ async function searchTransactionWindows(
             accountRef
           ),
           true,
-          queryController.signal
+          queryController.signal,
+          budget
         ),
       }),
       (result) => result.source instanceof NextResponse,
@@ -497,6 +511,69 @@ function createTransactionQueryForWindow(
   });
 }
 
+async function fetchCompleteBridgeTransactions(
+  bridgeBaseUrl: URL,
+  bridgeToken: string,
+  query: URLSearchParams,
+  requireDecisionGradeFields: boolean,
+  signal: AbortSignal,
+  budget: TransactionSearchBudget
+): Promise<BridgeTransactionSource | NextResponse> {
+  if (budget.remaining === 0) return budget.exhausted();
+  if (signal.aborted) return sourceUnavailable();
+  budget.remaining -= 1;
+  const source = await fetchBridgeTransactions(
+    bridgeBaseUrl, bridgeToken, query, requireDecisionGradeFields, signal
+  );
+  if (source instanceof NextResponse) return source;
+  const start = query.get("start_date");
+  const end = query.get("end_date");
+  if (start === null || end === null || !validCalendarDate(start) ||
+    !validCalendarDate(end) || start > end) return invalidSourceResponse();
+  const accountRef = query.get("account_id");
+  const sourceRefs = new Set(source.transactions.map((transaction) => transaction.transactionRef));
+  if (sourceRefs.size !== source.transactions.length) return invalidSourceResponse();
+  if (source.transactions.some((transaction) =>
+    transaction.occurredOn < start || transaction.occurredOn > end ||
+    (accountRef !== null && transaction.accountRef !== accountRef)
+  )) return invalidSourceResponse();
+  if (!source.incomplete) return source;
+  if (start === end) return budget.exhausted();
+
+  // Refetch disjoint dates rather than repeatedly scanning the same amount-filtered page.
+  const span = (Date.parse(`${end}T00:00:00Z`) - Date.parse(`${start}T00:00:00Z`)) / 86_400_000;
+  const midpoint = shiftDate(start, Math.floor(span / 2));
+  const leftQuery = new URLSearchParams(query);
+  leftQuery.set("end_date", midpoint);
+  const left = await fetchCompleteBridgeTransactions(
+    bridgeBaseUrl, bridgeToken, leftQuery, requireDecisionGradeFields, signal, budget
+  );
+  if (left instanceof NextResponse) return left;
+  const rightQuery = new URLSearchParams(query);
+  rightQuery.set("start_date", shiftDate(midpoint, 1));
+  const right = await fetchCompleteBridgeTransactions(
+    bridgeBaseUrl, bridgeToken, rightQuery, requireDecisionGradeFields, signal, budget
+  );
+  if (right instanceof NextResponse) return right;
+  const refs = new Set(left.transactions.map((transaction) => transaction.transactionRef));
+  for (const transaction of right.transactions) {
+    if (refs.has(transaction.transactionRef)) return invalidSourceResponse();
+    refs.add(transaction.transactionRef);
+  }
+  const transactions = [...left.transactions, ...right.transactions];
+  const byRef = new Map(transactions.map((transaction) => [transaction.transactionRef, transaction]));
+  if ((source.total !== null && source.total !== transactions.length) ||
+    source.transactions.some((transaction) =>
+      JSON.stringify(byRef.get(transaction.transactionRef)) !== JSON.stringify(transaction)
+    )) return invalidSourceResponse();
+  return {
+    transactions,
+    incomplete: false,
+    sourceAsOf: left.sourceAsOf < right.sourceAsOf ? left.sourceAsOf : right.sourceAsOf,
+    total: transactions.length,
+  };
+}
+
 async function fetchBridgeTransactions(
   bridgeBaseUrl: URL,
   bridgeToken: string,
@@ -522,6 +599,14 @@ async function fetchBridgeTransactions(
       }
     );
     if (!response.ok) {
+      if (response.status === 400 &&
+        response.headers.get("content-type")?.toLowerCase().includes("application/json")) {
+        const payload = await readBoundedJson(response);
+        if (plainObject(payload) && plainObject(payload.error) &&
+          payload.error.code === "transaction_query_too_broad") {
+          return { transactions: [], incomplete: true, sourceAsOf: "1970-01-01T00:00:00.000Z", total: null };
+        }
+      }
       await response.body?.cancel().catch(() => undefined);
       return sourceUnavailable();
     }
@@ -675,6 +760,7 @@ function parseBridgeTransactions(
   });
   return {
     transactions,
+    total: value.total as number,
     incomplete:
       (value.total as number) > transactions.length ||
       value.page.nextCursor !== null,
@@ -764,6 +850,14 @@ function queryTooBroad(): NextResponse {
     422,
     "bill_match_query_too_broad",
     "Bill match lookup must be narrowed"
+  );
+}
+
+function searchLimitExceeded(): NextResponse {
+  return gatewayError(
+    422,
+    "bill_match_search_limit_exceeded",
+    "Bill match search exceeded the bounded retrieval limit"
   );
 }
 
