@@ -2,8 +2,10 @@ import {
   defaultBillAmountToleranceMinorV1,
   parseBillMatchRequestV1,
   parseBillMatchRequestV2,
+  parseBillMatchRequestV3,
   rankBillMatchCandidatesV1,
   rankBillMatchCandidatesV2,
+  rankBillMatchCandidatesV3,
   type BillMatchTransactionV2,
 } from "@rsocko/tyrion-finance-insights";
 import { FinanceInsightContractValidationError } from "@rsocko/tyrion-finance-insights";
@@ -45,7 +47,72 @@ export async function matchBillToTransactionsV1(
   if (plainObject(body) && body.contractVersion === "2.0") {
     return matchBillToTransactionsV2(body, bridgeBaseUrl, bridgeToken);
   }
+  if (plainObject(body) && body.contractVersion === "3.0") {
+    return matchBillToTransactionsV3(body, bridgeBaseUrl, bridgeToken);
+  }
   return matchBillToTransactionsLegacyV1(body, bridgeBaseUrl, bridgeToken);
+}
+
+async function matchBillToTransactionsV3(
+  body: unknown,
+  bridgeBaseUrl: URL,
+  bridgeToken: string
+): Promise<NextResponse> {
+  const input = parseBillMatchRequestV3(body);
+  const runtime = await getFinanceInsightRuntime();
+  const policy = await readHouseholdCurrency();
+  if (policy instanceof NextResponse) return policy;
+  if (input.currency !== policy) return currencyMismatch();
+  const eligibleAccounts = await readBillMatchAccountRefs();
+  if (eligibleAccounts instanceof NextResponse) return eligibleAccounts;
+  const anchor = input.dueDate ?? input.billDate;
+  if (!anchor) throw new FinanceInsightContractValidationError("A date anchor is required");
+  const tolerance = input.amountToleranceMinor ?? defaultBillAmountToleranceMinorV1(input.expectedAmountMinor);
+  const searchAmount = input.search.amountMinor ?? input.expectedAmountMinor;
+  const searchTolerance = input.search.amountToleranceMinor ?? tolerance;
+  if (searchAmount + searchTolerance > 99_999_999_999) return queryTooBroad();
+  const searchedAt = new Date().toISOString();
+  const today = searchedAt.slice(0, 10);
+  const primary = createPrimarySearchWindow(input.billDate, input.dueDate, input.dateWindowDays, today);
+  const start = input.search.mode === "check"
+    ? primary.start
+    : input.search.startDate ?? shiftDate(primary.start, -30);
+  const end = input.search.mode === "check" ? today : input.search.endDate ?? today;
+  if (start > end || end > today) {
+    throw new FinanceInsightContractValidationError("Invalid bill match search dates");
+  }
+  if ((Date.parse(`${end}T00:00:00Z`) - Date.parse(`${start}T00:00:00Z`)) / 86_400_000 >= 3660) {
+    return queryTooBroad();
+  }
+  const primaryEnd = input.search.mode === "check" ? primary.end : end;
+  const primaryChunks = chunkSearchWindow({ start, end: primaryEnd });
+  const expansion = input.search.mode === "check" && primaryEnd < end
+    ? chunkSearchWindow({ start: shiftDate(primaryEnd, 1), end })
+    : [];
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), BRIDGE_TIMEOUT_MS);
+  const transactions = new Map<string, BillMatchTransactionV2>();
+  const sourceAsOf: string[] = [];
+  const makeRank = (windowEnd: string) => rankBillMatchCandidatesV3(
+    input,
+    [...transactions.values()],
+    createSearchContext(anchor, start, windowEnd, input.dateWindowDays, sourceAsOf, searchedAt, eligibleAccounts.length, transactions.size),
+    runtime.identityNamespace
+  );
+  try {
+    const error = await searchTransactionWindows(primaryChunks, eligibleAccounts, bridgeBaseUrl, bridgeToken, searchAmount, searchTolerance, controller, transactions, sourceAsOf);
+    if (error) return error;
+    let ranked = makeRank(primaryEnd);
+    for (const window of expansion) {
+      if (ranked.decisive) break;
+      const error = await searchTransactionWindows([window], eligibleAccounts, bridgeBaseUrl, bridgeToken, searchAmount, searchTolerance, controller, transactions, sourceAsOf);
+      if (error) return error;
+      ranked = makeRank(window.end);
+    }
+    return financeInsightJson(ranked.response);
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 async function matchBillToTransactionsLegacyV1(

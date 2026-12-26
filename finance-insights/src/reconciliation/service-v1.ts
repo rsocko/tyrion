@@ -30,9 +30,9 @@ export function rankBillMatchCandidatesV1(
     request.amountToleranceMinor ??
     defaultBillAmountToleranceMinorV1(request.amountMinor);
   const rankedCandidates = transactions
-    .map((transaction) => scoreCandidate(request, transaction, amountTolerance))
+    .map((transaction) => scoreBillMatchCandidateV1(request, transaction, amountTolerance))
     .filter((candidate) => candidate.scoreBasisPoints > 0)
-    .sort(compareCandidates);
+    .sort(compareBillMatchCandidatesV1);
   const candidates = rankedCandidates.slice(0, request.candidateLimit);
   const first = rankedCandidates[0];
   const second = rankedCandidates[1];
@@ -60,7 +60,7 @@ export function rankBillMatchCandidatesV1(
   );
 }
 
-function scoreCandidate(
+export function scoreBillMatchCandidateV1(
   request: BillMatchRequestV1,
   transaction: BillMatchTransactionV1,
   amountTolerance: number
@@ -173,7 +173,7 @@ function signal(
   };
 }
 
-function compareCandidates(
+export function compareBillMatchCandidatesV1(
   left: BillMatchCandidateV1,
   right: BillMatchCandidateV1
 ): number {

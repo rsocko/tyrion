@@ -3863,6 +3863,90 @@ test("bill matching exposes ambiguity and pending without leaking transaction de
   assert.equal((await pendingResponse.json()).paymentStatus, "pending");
 });
 
+test("bill matching capabilities require server authentication and advertise v3", async () => {
+  const url = `${uiUrl}/api/connector/v1/bill-matches`;
+  const missing = await fetch(url);
+  assert.equal(missing.status, 401);
+  const browser = await fetch(url, { headers: { ...insightHeaders({ Host: undefined }), Origin: "https://browser.example.invalid" } });
+  assert.equal(browser.status, 403);
+  const before = receivedRequests.length;
+  const response = await fetch(url, { headers: insightHeaders({ Host: undefined }) });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await response.json(), { contractVersion: "1.0", billMatchVersions: ["1.0", "2.0", "3.0"] });
+  assert.equal(receivedRequests.length, before);
+  const query = await fetch(`${url}?unexpected=1`, { headers: insightHeaders({ Host: undefined }) });
+  assert.equal(query.status, 422);
+});
+
+test("bill matching v3 discovers earlier candidates and excludes dismissed transactions", async () => {
+  bridgeAccounts.push({
+    id: "account-invented-checking", displayName: "Invented Checking",
+    type: "checking", mask: null, institution: null, currentBalance: 0, isActive: true,
+  });
+  bridgeTransactions.push({
+    ...bridgeTransactions[0],
+    id: "transaction-invented-earlier",
+    date: "2026-07-12",
+    amount: -150,
+    isPending: true,
+  });
+  bridgeTransactionTotal = bridgeTransactions.length;
+  const request = {
+    contractVersion: "3.0", requestRef: "request-invented", billRef: "bill-invented",
+    connectorRef: "connector-invented", payee: "Invented Utility Company",
+    expectedAmountMinor: 12345, currency: "USD", dueDate: "2026-08-15",
+    accountScope: "configuredEligible",
+    search: { mode: "discovery", amountMinor: 15000, amountToleranceMinor: 500,
+      candidateLimit: 1, excludedTransactionRefs: ["transaction-invented-utility"] },
+  };
+  const before = receivedRequests.length;
+  const response = await fetch(`${uiUrl}/api/connector/v1/bill-matches`, {
+    method: "POST", headers: insightHeaders({ Host: undefined }), body: JSON.stringify(request),
+  });
+  assert.equal(response.status, 200);
+  const result = await response.json();
+  assert.equal(result.candidates[0].transactionRef, "transaction-invented-earlier");
+  assert.equal(result.candidates[0].transactionState, "pending");
+  assert.equal(result.searchContext.windowStart, "2026-07-09");
+  assert.equal(result.searchContext.scoringAmountMinor, 12345);
+  assert.equal(result.searchContext.searchAmountMinor, 15000);
+  assert.equal(result.searchContext.candidatePoolSize, 1);
+  const lookups = receivedRequests.slice(before).filter((entry) => entry.path.startsWith("/transactions?"));
+  assert.ok(lookups.every((entry) => entry.path.includes("min_amount=-155.00") && entry.path.includes("max_amount=-145.00")));
+
+  bridgeTransactionNextCursor = "synthetic-next-page";
+  const incomplete = await fetch(`${uiUrl}/api/connector/v1/bill-matches`, {
+    method: "POST", headers: insightHeaders({ Host: undefined }), body: JSON.stringify(request),
+  });
+  assert.equal(incomplete.status, 422);
+  assert.equal((await incomplete.json()).error.code, "bill_match_query_too_broad");
+});
+
+test("bill matching v3 bounds request lists and search windows without changing v2 limits", async () => {
+  const request = {
+    contractVersion: "3.0", requestRef: "request-invented", billRef: "bill-invented",
+    connectorRef: "connector-invented", payee: "Invented Utility Company",
+    expectedAmountMinor: 12345, currency: "USD", dueDate: "2026-08-15",
+    accountScope: "configuredEligible",
+    search: { mode: "discovery", excludedTransactionRefs: Array.from({ length: 60 }, (_, i) => `transaction-invented-dismissed-${i}`) },
+  };
+  assert.ok(JSON.stringify(request).length > 1024);
+  const post = (body) => fetch(`${uiUrl}/api/connector/v1/bill-matches`, {
+    method: "POST", headers: insightHeaders({ Host: undefined }), body: JSON.stringify(body),
+  });
+  assert.equal((await post(request)).status, 200);
+  const legacy = await post({ ...request, contractVersion: "2.0" });
+  assert.equal(legacy.status, 413);
+  assert.equal((await legacy.json()).error.code, "payload_too_large");
+  const invalid = await post({ ...request, search: { mode: "discovery", candidateLimit: 51 } });
+  assert.equal(invalid.status, 400);
+  assert.equal((await invalid.json()).error.code, "invalid_request");
+  const broad = await post({ ...request, search: { mode: "discovery", startDate: "2000-01-01" } });
+  assert.equal(broad.status, 422);
+  assert.equal((await broad.json()).error.code, "bill_match_query_too_broad");
+});
+
 test("bill matching fails closed for unauthorized, caller-scoped, and unavailable requests", async () => {
   const requestBody = {
     contractVersion: "1.0",

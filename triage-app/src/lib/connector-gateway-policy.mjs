@@ -83,8 +83,11 @@ export function isBrowserConnectorRequest(headers) {
 export function evaluateConnectorRequest(method, segments, searchParams) {
   const path = Array.isArray(segments) ? segments.join("/") : "";
   if (path === "bill-matches") {
-    if (method !== "POST") return methodNotAllowed();
+    if (method !== "POST" && method !== "GET") return methodNotAllowed();
     if ([...searchParams.keys()].length > 0) return queryNotAccepted();
+    if (method === "GET") {
+      return { allowed: true, target: "bill-match-capabilities", acceptsBody: false, upstreamPath: "/bill-matches" };
+    }
     return {
       allowed: true,
       target: "bill-match",
