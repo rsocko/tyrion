@@ -3532,17 +3532,17 @@ test("bill matching v2 searches every catalog account without account environmen
       {
         kind: "amount",
         strength: "exact",
-        contributionBasisPoints: 5500,
+        contributionBasisPoints: 4000,
       },
       {
         kind: "date",
         strength: "exact",
-        contributionBasisPoints: 2500,
+        contributionBasisPoints: 2000,
       },
       {
         kind: "payee",
         strength: "exact",
-        contributionBasisPoints: 1500,
+        contributionBasisPoints: 3500,
       },
       {
         kind: "account",

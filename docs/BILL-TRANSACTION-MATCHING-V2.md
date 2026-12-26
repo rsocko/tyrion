@@ -8,7 +8,10 @@ actual normalized candidate values needed for an OWL or Mission Control decision
 It does not settle an OWL obligation, retain a relationship, or replace Monarch as
 transaction authority.
 
-`contractVersion: "1.0"` remains unchanged. V2 uses the same protected endpoint:
+The v1 and v2 response shapes and decision thresholds remain unchanged, but the
+shared scorer's revised weights can change scores, ordering, confidence, and match
+or payment statuses for both versions; see the v1 scoring documentation. V2 uses
+the same protected endpoint:
 
 ```text
 POST /api/connector/v1/bill-matches
@@ -111,17 +114,17 @@ complete.
         {
           "kind": "amount",
           "strength": "exact",
-          "contributionBasisPoints": 5500
+          "contributionBasisPoints": 4000
         },
         {
           "kind": "date",
           "strength": "exact",
-          "contributionBasisPoints": 2500
+          "contributionBasisPoints": 2000
         },
         {
           "kind": "payee",
           "strength": "exact",
-          "contributionBasisPoints": 1500
+          "contributionBasisPoints": 3500
         },
         {
           "kind": "account",
