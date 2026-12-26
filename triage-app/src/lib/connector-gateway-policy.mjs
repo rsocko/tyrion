@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 
 export const CONNECTOR_GATEWAY_BASE = "/api/connector/v1";
 export const MAX_CONNECTOR_REQUEST_BODY_BYTES = 1_024;
+export const MAX_CHECK_WRITEBACK_BODY_BYTES = 2_800_000;
 export const MAX_CONNECTOR_RESPONSE_BYTES = 8 * 1_024 * 1_024;
 
 const noQueryRoutes = new Map([
@@ -82,6 +83,27 @@ export function isBrowserConnectorRequest(headers) {
 
 export function evaluateConnectorRequest(method, segments, searchParams) {
   const path = Array.isArray(segments) ? segments.join("/") : "";
+  if (Array.isArray(segments) && segments[0] === "check-writebacks") {
+    if ([...searchParams.keys()].length > 0) return queryNotAccepted();
+    const ref = segments[2];
+    if (!ref || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(ref)) {
+      return reject(404, "connector_route_not_available", "This operation is not available through the connector gateway");
+    }
+    if (segments.length === 3 && segments[1] === "transactions") {
+      if (method !== "GET") return methodNotAllowed();
+      return { allowed: true, target: "check-writeback", upstreamPath: `/check-writebacks/transactions/${encodeURIComponent(ref)}`, acceptsBody: false, kind: "snapshot" };
+    }
+    if (segments[1] === "operations" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(ref)) {
+      if (segments.length === 3 && (method === "GET" || method === "POST")) {
+        return { allowed: true, target: "check-writeback", upstreamPath: `/check-writebacks/operations/${ref}`, acceptsBody: method === "POST", kind: method === "POST" ? "write" : "status" };
+      }
+      if (segments.length === 4 && segments[3] === "reconcile" && method === "POST") {
+        return { allowed: true, target: "check-writeback", upstreamPath: `/check-writebacks/operations/${ref}/reconcile`, acceptsBody: true, kind: "reconcile" };
+      }
+      return methodNotAllowed();
+    }
+    return reject(404, "connector_route_not_available", "This operation is not available through the connector gateway");
+  }
   if (path === "bill-matches") {
     if (method !== "POST" && method !== "GET") return methodNotAllowed();
     if ([...searchParams.keys()].length > 0) return queryNotAccepted();
@@ -199,6 +221,36 @@ export function evaluateConnectorRequest(method, segments, searchParams) {
     "connector_route_not_available",
     "This operation is not available through the connector gateway"
   );
+}
+
+export function parseCheckWritebackMutation(value, kind) {
+  const invalid = () => reject(400, "invalid_request", "Check write-back body is invalid");
+  if (!plainObject(value) || value.contractVersion !== "1.0") return invalid();
+  if (kind === "reconcile") {
+    if (Object.keys(value).length !== 3 || value.confirmed !== true ||
+        !["attached", "not_attached", "applied", "not_applied"].includes(value.outcome)) return invalid();
+    return { allowed: true, body: JSON.stringify(value) };
+  }
+  if (kind !== "write" || Object.keys(value).length !== 4 ||
+      typeof value.transactionRef !== "string" ||
+      !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value.transactionRef) ||
+      typeof value.snapshotToken !== "string" || !/^[a-f0-9]{64}$/.test(value.snapshotToken) ||
+      !plainObject(value.action) || value.action.confirmed !== true) return invalid();
+  const action = value.action;
+  if (action.type === "payee") {
+    if (Object.keys(action).length !== 3 || typeof action.merchantName !== "string" ||
+        !action.merchantName.trim() || action.merchantName.length > 120 ||
+        hasControlCharacter(action.merchantName)) return invalid();
+  } else if (action.type === "attachment") {
+    if (Object.keys(action).length !== 4 ||
+        !["application/pdf", "image/png", "image/jpeg"].includes(action.contentType) ||
+        typeof action.contentBase64 !== "string" || action.contentBase64.length > 2_796_204 ||
+        action.contentBase64.length % 4 !== 0 ||
+        !/^[A-Za-z0-9+/]+={0,2}$/.test(action.contentBase64) ||
+        !action.contentBase64.length ||
+        Buffer.byteLength(action.contentBase64, "base64") > 2 * 1024 * 1024) return invalid();
+  } else return invalid();
+  return { allowed: true, body: JSON.stringify(value) };
 }
 
 export function parseCategoryMutation(value) {

@@ -15,11 +15,13 @@ import os
 import re
 import sys
 import tempfile
+import hmac
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Literal, Optional
+from urllib.parse import unquote
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Path as PathParam, Query, Request
@@ -37,8 +39,10 @@ from bridge_runtime import (
     SessionInUseError,
     SessionManager,
     UpstreamFailure,
+    _SessionLease,
     classify_failure,
 )
+from check_writeback import Journal
 from contract import (
     CONTRACT_VERSION,
     AccountsResponse,
@@ -46,6 +50,11 @@ from contract import (
     AuthStatusResponse,
     BudgetsResponse,
     CashflowResponse,
+    CheckAttachmentAction,
+    CheckOperationResponse,
+    CheckReconcileRequest,
+    CheckTransactionResponse,
+    CheckWritebackRequest,
     CategoryGroupsResponse,
     CategoriesResponse,
     CategoryUpdateResponse,
@@ -92,10 +101,12 @@ from receipt_probe import (
     download_attachment_payload,
     get_receipt,
     list_receipts,
+    list_transaction_attachments,
     match_receipt,
     poll_receipt,
     start_receipt,
     upload_receipt_file,
+    upload_transaction_attachment,
 )
 
 if os.getenv("BRIDGE_LOAD_DOTENV", "").lower() in ("1", "true", "yes"):
@@ -196,6 +207,25 @@ RECEIPT_UPLOAD_TYPES = {
     "image/png": ".png",
     "application/pdf": ".pdf",
 }
+CHECK_DEMO_PAYEES: dict[str, str] = {}
+CHECK_DEMO_ATTACHMENTS: dict[str, list[str]] = {}
+
+
+class CheckAccessLogFilter(logging.Filter):
+    def filter(self, record):
+        return "/check-writebacks/" not in unquote(record.getMessage()).lower()
+
+
+class SensitiveAssetLogFilter(logging.Filter):
+    def filter(self, record):
+        message = unquote(record.getMessage()).lower()
+        return "cloudinary.com" not in message and "/check-writebacks/" not in message
+
+
+logging.getLogger("uvicorn.access").addFilter(CheckAccessLogFilter())
+logging.getLogger("httpx").addFilter(SensitiveAssetLogFilter())
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+logging.getLogger("gql").setLevel(logging.WARNING)
 
 
 def receipt_mutation_lock(receipt_id: str) -> asyncio.Lock:
@@ -549,6 +579,34 @@ app.add_middleware(
 
 @app.middleware("http")
 async def secure_bridge_request(request: Request, call_next):
+    check_path = request.url.path.startswith("/check-writebacks/")
+    if check_path and request.method != "OPTIONS" and not SETTINGS.authorizes(
+        request.headers.get("authorization"),
+        request.headers.get("x-bridge-token"),
+        required=True,
+    ):
+        return error_response(401, "bridge_auth_required", "Bridge authentication is required")
+    if check_path and request.method == "POST":
+        if request.headers.getlist("x-check-replay-only"):
+            return error_response(400, "invalid_request", "Replay-only header is no longer supported")
+        limit = 2_800_000
+        length = request.headers.get("content-length")
+        if length:
+            try:
+                if int(length) < 0:
+                    raise ValueError()
+                if int(length) > limit:
+                    return error_response(413, "payload_too_large", "Writeback payload is too large")
+            except ValueError:
+                return error_response(400, "invalid_request", "Content-Length is invalid")
+        chunks = []
+        size = 0
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > limit:
+                return error_response(413, "payload_too_large", "Writeback payload is too large")
+            chunks.append(chunk)
+        request._body = b"".join(chunks)
     body_limit = None
     body_description = None
     if request.url.path.startswith("/auth/") and request.method == "POST":
@@ -601,7 +659,7 @@ async def secure_bridge_request(request: Request, call_next):
 
     response = await call_next(request)
     response.headers["X-Monarch-Contract-Version"] = CONTRACT_VERSION
-    if request.url.path.startswith(("/auth/", "/receipts")):
+    if request.url.path.startswith(("/auth/", "/receipts", "/check-writebacks/")):
         response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -677,6 +735,8 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException):
 
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    if request.url.path.startswith("/check-writebacks/"):
+        return error_response(422, "invalid_request", "Invalid writeback request")
     first = exc.errors()[0]
     location = ".".join(str(part) for part in first["loc"] if part != "query")
     message = f"{location}: {first['msg']}" if location else first["msg"]
@@ -686,7 +746,10 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 # Global exception handler
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
-    logger.error("Unhandled error on %s %s", request.method, request.url.path)
+    if request.url.path.startswith("/check-writebacks/"):
+        logger.error("Unhandled check writeback error")
+    else:
+        logger.error("Unhandled error on %s %s", request.method, request.url.path)
     return error_response(500, "internal_error", "The bridge could not complete the request")
 
 
@@ -2050,6 +2113,277 @@ async def get_transaction(
         raise
     except Exception as e:
         raise upstream_error("transaction detail", e)
+
+
+def check_error(status: int, code: str, message: str):
+    return HTTPException(status, detail={"error": code, "message": message})
+
+
+def check_journal() -> Journal:
+    try:
+        return Journal(session_manager.path)
+    except Exception:
+        raise check_error(503, "journal_unavailable", "Writeback journal is unavailable") from None
+
+
+def check_operation_response(operation_id: str, row) -> CheckOperationResponse:
+    return CheckOperationResponse(
+        operation_id=operation_id, type=row[1], status=row[2],
+        reconciliation_outcome=row[3],
+        reconciliation_basis="operator_asserted" if row[3] else None,
+    )
+
+
+def check_existing_operation(journal: Journal, operation_id: str, fingerprint: str):
+    row = journal.get(journal.digest("operation", operation_id))
+    if not row:
+        return None
+    if not hmac.compare_digest(row[0], fingerprint):
+        raise check_error(409, "operation_conflict", "Operation identifier has a different request")
+    return check_operation_response(operation_id, row)
+
+
+async def check_snapshot(transaction_ref: str, journal: Journal, client=None):
+    try:
+        if DEMO_MODE:
+            raw = DemoProvider.get_transaction_detail(transaction_ref)
+            attachment_ids = list(CHECK_DEMO_ATTACHMENTS.get(transaction_ref, []))
+            if raw is not None and transaction_ref in CHECK_DEMO_PAYEES:
+                raw["merchant"] = {"name": CHECK_DEMO_PAYEES[transaction_ref]}
+        else:
+            result = await client.get_transaction_details(transaction_ref, redirect_posted=False)
+            raw = result.get("getTransaction") if isinstance(result, dict) else None
+            attachment_ids = None
+        if raw is None:
+            raise check_error(404, "transaction_not_found", "Transaction was not found")
+        if not isinstance(raw, dict) or raw.get("id") != transaction_ref:
+            raise ValueError()
+        pending = raw.get("pending", raw.get("isPending"))
+        if not isinstance(pending, bool):
+            raise ValueError()
+        if pending:
+            raise check_error(409, "transaction_ineligible", "Transaction is not posted")
+        account = raw.get("account")
+        merchant = raw.get("merchant")
+        account_ref = account.get("id") if isinstance(account, dict) else None
+        payee = merchant.get("name") if isinstance(merchant, dict) else None
+        transaction_date = date.fromisoformat(raw["date"])
+        raw_amount = raw["amount"]
+        if isinstance(raw_amount, bool) or not isinstance(raw_amount, (int, float, Decimal)):
+            raise ValueError()
+        amount = Decimal(str(raw_amount))
+        if (
+            not isinstance(account_ref, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", account_ref)
+            or not isinstance(payee, str) or not payee.strip() or len(payee) > 120
+            or any(ord(c) < 32 or ord(c) == 127 for c in payee)
+            or not amount.is_finite() or abs(amount) > MAX_AMOUNT
+            or amount * 100 != (amount * 100).to_integral_value()
+        ):
+            raise ValueError()
+        if attachment_ids is None:
+            attachment_snapshot = await list_transaction_attachments(client, transaction_ref)
+            attachment_ids = [item.id for item in attachment_snapshot.attachments]
+        if len(attachment_ids) > 25 or len(set(attachment_ids)) != len(attachment_ids):
+            raise ValueError()
+        data = {
+            "transactionRef": transaction_ref, "accountRef": account_ref,
+            "transactionDate": transaction_date.isoformat(), "amountMinor": int(amount * 100),
+            "payee": payee, "attachmentIds": sorted(attachment_ids), "pending": pending,
+        }
+        response = CheckTransactionResponse(
+            transaction_ref=transaction_ref, snapshot_token=journal.digest("snapshot", data),
+            account_ref=account_ref, transaction_date=transaction_date,
+            amount_minor=int(amount * 100), payee=payee,
+            attachment_count=len(attachment_ids), eligible=amount < 0,
+        )
+        return response, data
+    except HTTPException:
+        raise
+    except Exception:
+        raise check_error(502, "snapshot_unavailable", "Transaction snapshot is unavailable") from None
+
+
+@app.get("/check-writebacks/transactions/{transaction_ref}", response_model=CheckTransactionResponse)
+async def get_check_transaction(
+    transaction_ref: str = PathParam(..., min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]*$"),
+):
+    journal = check_journal()
+    client = None if DEMO_MODE else await get_client()
+    response, _ = await check_snapshot(transaction_ref, journal, client)
+    return response
+
+
+@app.get("/check-writebacks/operations/{operation_id}", response_model=CheckOperationResponse)
+async def get_check_operation(
+    response: Response,
+    operation_id: str = PathParam(..., min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]*$"),
+):
+    journal = check_journal()
+    try:
+        row = journal.get(journal.digest("operation", operation_id))
+    except Exception:
+        raise check_error(503, "journal_unavailable", "Writeback journal is unavailable") from None
+    if not row:
+        raise check_error(404, "operation_not_found", "Operation was not found")
+    response.headers["X-Check-Replay-Only-Supported"] = "1"
+    return check_operation_response(operation_id, row)
+
+
+@app.post("/check-writebacks/operations/{operation_id}", response_model=CheckOperationResponse)
+async def create_check_operation(
+    update: CheckWritebackRequest,
+    operation_id: str = PathParam(..., min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]*$"),
+):
+    journal = check_journal()
+    operation_key = journal.digest("operation", operation_id)
+    fingerprint = journal.digest("request", update.model_dump(mode="json", by_alias=True))
+    lease = _SessionLease(session_manager.path.parent / "check-writeback.lease")
+    try:
+        lease.acquire()
+    except Exception:
+        raise check_error(409, "writeback_busy", "Another writeback is in progress") from None
+    try:
+        existing = check_existing_operation(journal, operation_id, fingerprint)
+        if existing is not None:
+            return existing
+        content = None
+        if isinstance(update.action, CheckAttachmentAction):
+            try:
+                content = base64.b64decode(update.action.content_base64, validate=True)
+                signatures = {
+                    "application/pdf": b"%PDF-",
+                    "image/png": b"\x89PNG\r\n\x1a\n",
+                    "image/jpeg": b"\xff\xd8\xff",
+                }
+                if (not content or len(content) > MAX_UPLOAD_BYTES
+                    or base64.b64encode(content).decode("ascii") != update.action.content_base64
+                    or not content.startswith(signatures[update.action.content_type])):
+                    raise ValueError()
+            except (ValueError, binascii.Error):
+                raise check_error(422, "invalid_attachment", "Attachment content is invalid") from None
+        client = None if DEMO_MODE else await get_client()
+        snapshot, before = await check_snapshot(update.transaction_ref, journal, client)
+        if not snapshot.eligible:
+            raise check_error(409, "transaction_ineligible", "Transaction is not an outgoing payment")
+        if not hmac.compare_digest(snapshot.snapshot_token, update.snapshot_token):
+            raise check_error(409, "snapshot_mismatch", "Transaction changed; refresh the snapshot")
+        kind = update.action.type
+        transaction_key = journal.digest("transaction", update.transaction_ref)
+        claim = journal.claim(operation_key, transaction_key, fingerprint, kind)
+        if claim == "attachment_unresolved":
+            raise check_error(409, claim, "A prior attachment outcome must be reconciled")
+        if claim == "payee_unresolved":
+            raise check_error(409, claim, "A prior payee outcome requires manual investigation")
+        status = "unknown"
+        try:
+            if kind == "payee" and snapshot.payee == update.action.merchant_name:
+                status = "unchanged"
+            elif kind == "payee":
+                if DEMO_MODE:
+                    CHECK_DEMO_PAYEES[update.transaction_ref] = update.action.merchant_name
+                else:
+                    result = await client.update_transaction(
+                        update.transaction_ref, merchant_name=update.action.merchant_name
+                    )
+                    mutation = result.get("updateTransaction") if isinstance(result, dict) else None
+                    changed = mutation.get("transaction") if isinstance(mutation, dict) else None
+                    merchant = changed.get("merchant") if isinstance(changed, dict) else None
+                    if (not isinstance(mutation, dict) or mutation.get("errors")
+                        or not isinstance(changed, dict) or changed.get("id") != update.transaction_ref
+                        or not isinstance(merchant, dict) or merchant.get("name") != update.action.merchant_name):
+                        raise ValueError()
+                after, after_data = await check_snapshot(update.transaction_ref, journal, client)
+                if (after.payee == update.action.merchant_name
+                    and all(before[key] == after_data[key] for key in ("accountRef", "transactionDate", "amountMinor", "pending", "attachmentIds"))):
+                    status = "succeeded"
+            else:
+                extension = RECEIPT_UPLOAD_TYPES[update.action.content_type]
+                if DEMO_MODE:
+                    attachment_id = journal.digest("demo-attachment", operation_id)
+                    CHECK_DEMO_ATTACHMENTS.setdefault(update.transaction_ref, []).append(attachment_id)
+                else:
+                    attachment = await upload_transaction_attachment(
+                        client, update.transaction_ref, filename=f"check{extension}",
+                        content_type=update.action.content_type, content=content,
+                    )
+                    attachment_id = attachment.id
+                _, after_data = await check_snapshot(update.transaction_ref, journal, client)
+                if (attachment_id not in before["attachmentIds"]
+                    and attachment_id in after_data["attachmentIds"]
+                    and all(before[key] == after_data[key] for key in ("accountRef", "transactionDate", "amountMinor", "pending", "payee"))
+                    and set(after_data["attachmentIds"]) == set(before["attachmentIds"]) | {attachment_id}):
+                    status = "succeeded"
+        except Exception:
+            status = "unknown"
+        journal.finish(operation_key, status)
+        return check_operation_response(operation_id, journal.get(operation_key))
+    except HTTPException:
+        raise
+    except Exception:
+        raise check_error(503, "journal_unavailable", "Writeback journal is unavailable") from None
+    finally:
+        lease.release()
+
+
+@app.post("/check-writebacks/operations/{operation_id}/replay", response_model=CheckOperationResponse)
+async def replay_check_operation(
+    update: CheckWritebackRequest,
+    operation_id: str = PathParam(..., min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]*$"),
+):
+    journal = check_journal()
+    fingerprint = journal.digest("request", update.model_dump(mode="json", by_alias=True))
+    lease = _SessionLease(session_manager.path.parent / "check-writeback.lease")
+    try:
+        lease.acquire()
+    except Exception:
+        raise check_error(409, "writeback_busy", "Another writeback is in progress") from None
+    try:
+        existing = check_existing_operation(journal, operation_id, fingerprint)
+        if existing is None:
+            raise check_error(404, "operation_not_found", "Operation was not found")
+        return existing
+    except HTTPException:
+        raise
+    except Exception:
+        raise check_error(503, "journal_unavailable", "Writeback journal is unavailable") from None
+    finally:
+        lease.release()
+
+
+@app.post("/check-writebacks/operations/{operation_id}/reconcile", response_model=CheckOperationResponse)
+async def reconcile_check_operation(
+    update: CheckReconcileRequest,
+    operation_id: str = PathParam(..., min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]*$"),
+):
+    journal = check_journal()
+    operation_key = journal.digest("operation", operation_id)
+    lease = _SessionLease(session_manager.path.parent / "check-writeback.lease")
+    try:
+        lease.acquire()
+    except Exception:
+        raise check_error(409, "writeback_busy", "Another writeback is in progress") from None
+    try:
+        row = journal.get(operation_key)
+        if not row:
+            raise check_error(404, "operation_not_found", "Operation was not found")
+        allowed_outcomes = {
+            "attachment": {"attached", "not_attached"},
+            "payee": {"applied", "not_applied"},
+        }
+        if update.outcome not in allowed_outcomes.get(row[1], set()):
+            raise check_error(409, "reconciliation_conflict", "Operation cannot be reconciled with this outcome")
+        if row[3] == update.outcome:
+            return check_operation_response(operation_id, row)
+        if not journal.reconcile(operation_key, update.outcome):
+            raise check_error(409, "reconciliation_conflict", "Operation cannot be reconciled with this outcome")
+        return check_operation_response(operation_id, journal.get(operation_key))
+    except HTTPException:
+        raise
+    except Exception:
+        raise check_error(503, "journal_unavailable", "Writeback journal is unavailable") from None
+    finally:
+        lease.release()
 
 
 @app.patch("/transactions/{transaction_id}/category", response_model=CategoryUpdateResponse)

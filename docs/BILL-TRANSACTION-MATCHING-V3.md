@@ -8,7 +8,7 @@ reviewed mappings and passes them per request; Tyrion does not store them.
 Capability discovery uses `GET /api/connector/v1/bill-matches` with the same
 server-only bearer authentication, browser-origin rejection, and no-store
 semantics as POST. A successful response is
-`{"contractVersion":"1.0","billMatchVersions":["1.0","2.0","3.0"],"unmappedSearchSupported":true}`.
+`{"contractVersion":"1.0","billMatchVersions":["1.0","2.0","3.0","4.0"],"unmappedSearchSupported":true}`.
 Only a validated successful response containing `3.0` establishes v3 support.
 Namespace-free check and discovery additionally require
 `unmappedSearchSupported: true`; a missing or false field means unsupported,
@@ -88,6 +88,17 @@ No upstream error text is exposed. Other v2 failure codes and
 security boundaries apply. Result truncation is separate from incomplete source
 search: `resultsTruncated` reports that ranked candidates exceeded the result
 limit; an incomplete source search never returns successful results.
+
+## Negotiated v4 check indicator
+
+V4 uses the same request and response as v3, with `contractVersion: "4.0"`
+and a required nullable `checkNumberIndicator` on each candidate. When a bank
+statement or provider description contains an unambiguous `CHECK # 123`-style
+indicator, this is a string of 1–12 digits, preserving leading zeroes.
+Conflicting or absent indicators yield null. Merchant names and structured
+check-number fields are not used. The indicator is advisory and never writes a
+transaction. The v4 request has the same 32 KiB limit as v3; negotiate support
+through capability discovery before requesting it.
 
 ## Safe incident diagnostics
 

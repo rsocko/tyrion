@@ -5,7 +5,7 @@ import { billMatchCandidateSchemaV2, billMatchRequestFieldsV2, billMatchSearchCo
 
 const { contractVersion: _version, candidateLimit: _limit, ...billFields } = billMatchRequestFieldsV2;
 
-export const billMatchRequestSchemaV3 = z.strictObject({
+export const billMatchRequestFieldsV3 = {
   ...billFields,
   contractVersion: z.literal('3.0'),
   connectorRef: sourceReferenceSchema.optional(),
@@ -19,7 +19,24 @@ export const billMatchRequestSchemaV3 = z.strictObject({
     candidateLimit: z.number().int().min(1).max(50).default(20),
     excludedTransactionRefs: z.array(sourceReferenceSchema).max(100).default([]),
   }),
-}).superRefine((value, context) => {
+};
+
+export function refineBillMatchRequestV3(
+  value: {
+    dueDate?: string;
+    billDate?: string;
+    connectorRef?: string;
+    reviewedPayeeRefs: string[];
+    search: {
+      mode: 'check' | 'discovery';
+      startDate?: string;
+      endDate?: string;
+      amountMinor?: number;
+      amountToleranceMinor?: number;
+    };
+  },
+  context: z.RefinementCtx
+) {
   if (value.reviewedPayeeRefs.length > 0 && value.connectorRef === undefined) {
     context.addIssue({ code: 'custom', path: ['connectorRef'], message: 'connectorRef is required for reviewed payee references' });
   }
@@ -34,7 +51,13 @@ export const billMatchRequestSchemaV3 = z.strictObject({
   if (value.search.startDate && value.search.endDate && value.search.startDate > value.search.endDate) {
     context.addIssue({ code: 'custom', path: ['search'], message: 'startDate must not be after endDate' });
   }
-});
+}
+
+function createBillMatchRequestSchema() {
+  return z.strictObject(billMatchRequestFieldsV3);
+}
+
+export const billMatchRequestSchemaV3 = createBillMatchRequestSchema().superRefine(refineBillMatchRequestV3);
 
 export const billMatchResponseSchemaV3 = z.strictObject({
   contractVersion: z.literal('3.0'),

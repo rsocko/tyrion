@@ -18,6 +18,7 @@ import {
   evaluateConnectorRequest,
   MAX_CONNECTOR_RESPONSE_BYTES,
   parseCategoryMutation,
+  parseCheckWritebackMutation,
   parseMerchantMutation,
   parseReviewMutation,
   parseTagCreateMutation,
@@ -78,6 +79,10 @@ let financeContract;
 let receivedRequests = [];
 let bridgeResponseMode = "normal";
 let bridgePathResponseModes = new Map();
+let bridgeCheckOperations = new Map();
+let bridgeCheckAccountEligible = true;
+let bridgeCheckReplaySupported = true;
+let dropCheckOperationAfterRead = false;
 let authState = "connected";
 let healthPayloadOverride;
 let authStatusPayloadOverride;
@@ -241,7 +246,7 @@ before(async () => {
         response.end(payload);
         return;
       }
-      if (responseMode === "malformed-json") {
+      if (responseMode === "malformed-json" || (responseMode === "malformed-post" && request.method === "POST")) {
         response.writeHead(200, {
           "Content-Type": "application/json",
           "X-Monarch-Contract-Version": "1.0",
@@ -315,6 +320,41 @@ before(async () => {
       const requestBody = chunks.length
         ? JSON.parse(Buffer.concat(chunks).toString("utf8"))
         : null;
+      const checkSnapshot = /^\/check-writebacks\/transactions\/([^/]+)$/.exec(request.url);
+      if (checkSnapshot && request.method === "GET") {
+        response.writeHead(200, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({
+          contractVersion: "1.0",
+          transactionRef: checkSnapshot[1],
+          snapshotToken: "a".repeat(64),
+          accountRef: checkSnapshot[1] === "ineligible" || !bridgeCheckAccountEligible ? "missing-account" : "invented-card",
+          eligible: true,
+        }));
+        return;
+      }
+      const checkOperation = /^\/check-writebacks\/operations\/([0-9a-f-]+)(\/replay)?$/.exec(request.url);
+      if (checkOperation) {
+        const operationPath = `/check-writebacks/operations/${checkOperation[1]}`;
+        const existing = bridgeCheckOperations.get(operationPath);
+        if (request.method === "GET" && !existing || checkOperation[2] && !existing) {
+          response.writeHead(404, { "Content-Type": "application/json" });
+          response.end(JSON.stringify({ error: { code: "operation_not_found", message: "Not found" } }));
+          return;
+        }
+        if (request.method === "POST" && existing && existing !== JSON.stringify(requestBody)) {
+          response.writeHead(409, { "Content-Type": "application/json" });
+          response.end(JSON.stringify({ error: { code: "operation_conflict", message: "Conflict" } }));
+          return;
+        }
+        if (request.method === "POST" && !checkOperation[2]) bridgeCheckOperations.set(operationPath, JSON.stringify(requestBody));
+        if (request.method === "GET" && dropCheckOperationAfterRead) bridgeCheckOperations.delete(operationPath);
+        response.writeHead(200, {
+          "Content-Type": "application/json",
+          ...(bridgeCheckReplaySupported ? { "X-Check-Replay-Only-Supported": "1" } : {}),
+        });
+        response.end(JSON.stringify({ contractVersion: "1.0", operationId: checkOperation[1], type: "payee", status: "succeeded", reconciliationOutcome: null, reconciliationBasis: null }));
+        return;
+      }
       const transactionMatch = /^\/transactions\/([^/]+)$/.exec(request.url);
       const transactionTagsMatch =
         /^\/transactions\/([^/]+)\/tags$/.exec(request.url);
@@ -2695,6 +2735,10 @@ beforeEach(async () => {
   receivedRequests = [];
   bridgeResponseMode = "normal";
   bridgePathResponseModes = new Map();
+  bridgeCheckOperations = new Map();
+  bridgeCheckAccountEligible = true;
+  bridgeCheckReplaySupported = true;
+  dropCheckOperationAfterRead = false;
   authState = "connected";
   healthPayloadOverride = undefined;
   authStatusPayloadOverride = undefined;
@@ -2956,6 +3000,87 @@ test("connector policy exposes exactly the backend connector operations", () => 
     assert.equal(result.allowed, false, path);
     assert.equal(result.status, 404);
   }
+});
+
+test("check write-back gateway accepts only scoped routes and explicit confirmed actions", () => {
+  const operation = "12345678-1234-1234-1234-123456789abc";
+  for (const [method, path] of [
+    ["GET", "check-writebacks/transactions/invented-transaction"],
+    ["POST", `check-writebacks/operations/${operation}`],
+    ["GET", `check-writebacks/operations/${operation}`],
+    ["POST", `check-writebacks/operations/${operation}/reconcile`],
+  ]) {
+    assert.equal(evaluateConnectorRequest(method, path.split("/"), new URLSearchParams()).allowed, true);
+    assert.equal(evaluateConnectorRequest(method, path.split("/"), new URLSearchParams("extra=1")).allowed, false);
+  }
+  assert.equal(evaluateConnectorRequest("POST", ["check-writebacks", "operations", operation, "replay"], new URLSearchParams()).allowed, false);
+  assert.equal(evaluateConnectorRequest("GET", ["check-writebacks", "transactions", "../secret"], new URLSearchParams()).allowed, false);
+  const base = { contractVersion: "1.0", transactionRef: "invented-transaction", snapshotToken: "a".repeat(64) };
+  const payee = { ...base, action: { type: "payee", confirmed: true, merchantName: "Invented Payee" } };
+  const attachment = { ...base, action: { type: "attachment", confirmed: true, contentType: "application/pdf", contentBase64: "cGRm" } };
+  assert.equal(parseCheckWritebackMutation(payee, "write").allowed, true);
+  assert.equal(parseCheckWritebackMutation(attachment, "write").allowed, true);
+  for (const [size, allowed] of [[2 * 1024 * 1024, true], [2 * 1024 * 1024 + 1, false]]) {
+    const contentBase64 = Buffer.alloc(size).toString("base64");
+    assert.equal(parseCheckWritebackMutation({ ...attachment, action: { ...attachment.action, contentBase64 } }, "write").allowed, allowed);
+  }
+  for (const body of [
+    { ...payee, action: { ...payee.action, confirmed: false } },
+    { ...payee, action: { ...payee.action, extra: true } },
+    { ...attachment, action: { ...attachment.action, contentBase64: "invalid!" } },
+    { ...attachment, action: { ...attachment.action, contentType: "text/html" } },
+    { ...base, snapshotToken: "invalid", action: payee.action },
+  ]) assert.equal(parseCheckWritebackMutation(body, "write").allowed, false);
+  assert.equal(parseCheckWritebackMutation({ contractVersion: "1.0", confirmed: true, outcome: "not_attached" }, "reconcile").allowed, true);
+  assert.equal(parseCheckWritebackMutation({ contractVersion: "1.0", confirmed: true, outcome: "not_applied" }, "reconcile").allowed, true);
+  assert.equal(parseCheckWritebackMutation({ contractVersion: "1.0", confirmed: false, outcome: "not_attached" }, "reconcile").allowed, false);
+});
+
+test("check write-back gateway checks authorization, account eligibility and ambiguous transport", async () => {
+  const operation = "12345678-1234-1234-1234-123456789abc";
+  const path = `/api/connector/v1/check-writebacks/operations/${operation}`;
+  const body = {
+    contractVersion: "1.0", transactionRef: "invented-transaction", snapshotToken: "a".repeat(64),
+    action: { type: "payee", confirmed: true, merchantName: "Invented Payee" },
+  };
+  const headers = { Authorization: `Bearer ${serviceToken}`, "Content-Type": "application/json" };
+  const denied = await fetch(`${uiUrl}${path}`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  assert.equal(denied.status, 401);
+  assert.equal(receivedRequests.length, 0);
+  const ineligible = await fetch(`${uiUrl}${path}`, {
+    method: "POST", headers: { ...headers, "X-Check-Replay-Only": "true" },
+    body: JSON.stringify({ ...body, transactionRef: "ineligible" }),
+  });
+  assert.equal(ineligible.status, 403);
+  assert.equal(receivedRequests.some((request) => request.path.startsWith("/check-writebacks/operations/") && request.method === "POST"), false);
+  const accepted = await fetch(`${uiUrl}${path}`, { method: "POST", headers, body: JSON.stringify(body) });
+  assert.equal(accepted.status, 200);
+  assert.equal(receivedRequests.filter((request) => request.path.startsWith("/check-writebacks/operations/") && request.method === "POST").length, 1);
+  bridgeCheckAccountEligible = false;
+  const beforeReplay = receivedRequests.length;
+  const replay = await fetch(`${uiUrl}${path}`, { method: "POST", headers, body: JSON.stringify(body) });
+  assert.equal(replay.status, 200);
+  assert.equal(receivedRequests.slice(beforeReplay).some((request) => request.path.startsWith("/check-writebacks/transactions/")), false);
+  assert.equal(receivedRequests.at(-1).path, `/check-writebacks/operations/${operation}/replay`);
+  const conflict = await fetch(`${uiUrl}${path}`, {
+    method: "POST", headers, body: JSON.stringify({ ...body, action: { ...body.action, merchantName: "Different Payee" } }),
+  });
+  assert.equal(conflict.status, 409);
+  bridgePathResponseModes.set(`/check-writebacks/operations/${operation}/replay`, "malformed-post");
+  const unknown = await fetch(`${uiUrl}${path}`, { method: "POST", headers, body: JSON.stringify(body) });
+  assert.equal(unknown.status, 502);
+  assert.equal((await unknown.json()).error.code, "writeback_outcome_unknown");
+  bridgePathResponseModes.clear();
+  bridgeCheckReplaySupported = false;
+  const unsupported = await fetch(`${uiUrl}${path}`, { method: "POST", headers, body: JSON.stringify(body) });
+  assert.equal(unsupported.status, 403);
+  bridgeCheckReplaySupported = true;
+  dropCheckOperationAfterRead = true;
+  const disappeared = await fetch(`${uiUrl}${path}`, { method: "POST", headers, body: JSON.stringify(body) });
+  assert.equal(disappeared.status, 404);
+  assert.equal(receivedRequests.at(-1).path, `/check-writebacks/operations/${operation}/replay`);
 });
 
 test("connector policy strictly bounds and canonicalizes transaction queries", () => {
@@ -3872,7 +3997,7 @@ test("bill matching exposes ambiguity and pending without leaking transaction de
   assert.equal((await pendingResponse.json()).paymentStatus, "pending");
 });
 
-test("bill matching capabilities require server authentication and advertise v3", async () => {
+test("bill matching capabilities require server authentication and advertise v4", async () => {
   const url = `${uiUrl}/api/connector/v1/bill-matches`;
   const missing = await fetch(url);
   assert.equal(missing.status, 401);
@@ -3882,42 +4007,73 @@ test("bill matching capabilities require server authentication and advertise v3"
   const response = await fetch(url, { headers: insightHeaders({ Host: undefined }) });
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("cache-control"), "no-store");
-  assert.deepEqual(await response.json(), { contractVersion: "1.0", billMatchVersions: ["1.0", "2.0", "3.0"], unmappedSearchSupported: true });
+  assert.deepEqual(await response.json(), { contractVersion: "1.0", billMatchVersions: ["1.0", "2.0", "3.0", "4.0"], unmappedSearchSupported: true });
   assert.equal(receivedRequests.length, before);
   const query = await fetch(`${url}?unexpected=1`, { headers: insightHeaders({ Host: undefined }) });
   assert.equal(query.status, 422);
 });
 
-test("bill matching v3 supports unmapped check and discovery but rejects unscoped reviewed refs", async () => {
+test("bill matching v4 exposes bank check indicators without changing v3", async () => {
+  bridgeAccounts.push({
+    id: "account-invented-checking", displayName: "Invented Checking",
+    type: "checking", mask: null, institution: null, currentBalance: 0, isActive: true,
+  });
+  bridgeTransactions[0].statementDescriptors = [
+    { kind: "statement", text: "CHECK # 0123", source: { system: "monarch", field: "plaidName" } },
+  ];
+  const body = {
+    requestRef: "request-invented", billRef: "bill-invented",
+    connectorRef: "connector-invented", payee: "Invented Utility Company",
+    expectedAmountMinor: 12345, currency: "USD", dueDate: "2026-08-15",
+    accountScope: "configuredEligible", search: { mode: "check" },
+  };
+  for (const version of ["3.0", "4.0"]) {
+    const response = await fetch(`${uiUrl}/api/connector/v1/bill-matches`, {
+      method: "POST", headers: insightHeaders({ Host: undefined }),
+      body: JSON.stringify({ ...body, contractVersion: version }),
+    });
+    assert.equal(response.status, 200);
+    const result = await response.json();
+    assert.equal(result.contractVersion, version);
+    assert.equal(result.candidates.length, 1);
+    if (version === "4.0") assert.equal(result.candidates[0].checkNumberIndicator, "0123");
+    else assert.equal("checkNumberIndicator" in result.candidates[0], false);
+  }
+});
+
+test("bill matching v3 and v4 support unmapped searches but reject unscoped reviewed refs", async () => {
   bridgeAccounts.push({
     id: "account-invented-checking", displayName: "Invented Checking",
     type: "checking", mask: null, institution: null, currentBalance: 0, isActive: true,
   });
   const url = `${uiUrl}/api/connector/v1/bill-matches`;
   const request = {
-    contractVersion: "3.0", requestRef: "request-invented", billRef: "bill-invented",
+    requestRef: "request-invented", billRef: "bill-invented",
     payee: "Invented Utility Company", expectedAmountMinor: 12345, currency: "USD",
     dueDate: "2026-08-15", accountScope: "configuredEligible",
   };
-  for (const mode of ["check", "discovery"]) {
+  for (const version of ["3.0", "4.0"]) {
+    for (const mode of ["check", "discovery"]) {
+      const response = await fetch(url, {
+        method: "POST", headers: insightHeaders({ Host: undefined }),
+        body: JSON.stringify({ ...request, contractVersion: version, ...(mode === "discovery" ? { reviewedPayeeRefs: [] } : {}), search: { mode } }),
+      });
+      assert.equal(response.status, 200);
+      const result = await response.json();
+      assert.ok(result.candidates.length > 0);
+      assert.equal(result.candidates[0].payeeRef, null);
+      assert.equal(result.candidates[0].reviewedPayeeMatch, false);
+      if (version === "4.0") assert.equal(result.candidates[0].checkNumberIndicator, null);
+    }
+    const before = receivedRequests.length;
     const response = await fetch(url, {
       method: "POST", headers: insightHeaders({ Host: undefined }),
-      body: JSON.stringify({ ...request, ...(mode === "discovery" ? { reviewedPayeeRefs: [] } : {}), search: { mode } }),
+      body: JSON.stringify({ ...request, contractVersion: version, reviewedPayeeRefs: [`payee-v1_${"a".repeat(43)}`], search: { mode: "check" } }),
     });
-    assert.equal(response.status, 200);
-    const result = await response.json();
-    assert.ok(result.candidates.length > 0);
-    assert.equal(result.candidates[0].payeeRef, null);
-    assert.equal(result.candidates[0].reviewedPayeeMatch, false);
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).error.code, "invalid_request");
+    assert.equal(receivedRequests.length, before);
   }
-  const before = receivedRequests.length;
-  const response = await fetch(url, {
-    method: "POST", headers: insightHeaders({ Host: undefined }),
-    body: JSON.stringify({ ...request, reviewedPayeeRefs: [`payee-v1_${"a".repeat(43)}`], search: { mode: "check" } }),
-  });
-  assert.equal(response.status, 400);
-  assert.equal((await response.json()).error.code, "invalid_request");
-  assert.equal(receivedRequests.length, before);
 });
 
 test("bill matching v3 discovers earlier candidates and excludes dismissed transactions", async () => {
@@ -5704,6 +5860,14 @@ test("container and homelab contracts separate public connector and private attr
     compose,
     /routers\.tyrion-connector-secure\.rule=.*Path\(`\/api\/connector\/v1\/health`\).*Path\(`\/api\/connector\/v1\/document-expectation-signals`\).*\^\/api\/connector\/v1\/document-expectation-signals\/.*\^\/api\/connector\/v1\/transactions\//
   );
+  for (const router of ["tyrion-connector", "tyrion-connector-secure"]) {
+    const rule = compose.split("\n").find((line) => line.includes(`routers.${router}.rule=`));
+    assert.ok(rule?.includes("Path(`/api/connector/v1/bill-matches`)"));
+    assert.ok(rule?.includes("^/api/connector/v1/check-writebacks/transactions/"));
+    assert.ok(rule?.includes("^/api/connector/v1/check-writebacks/operations/"));
+    assert.ok(compose.includes(`routers.${router}.observability.accessLogs=false`));
+    assert.ok(compose.includes(`routers.${router}.observability.tracing=false`));
+  }
   assert.match(
     compose,
     /routers\.tyrion-connector-secure\.middlewares=tyrion-public-connector-marker,compression@file,security-headers@file/

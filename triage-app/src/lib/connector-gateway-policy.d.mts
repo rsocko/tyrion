@@ -1,5 +1,6 @@
 export const CONNECTOR_GATEWAY_BASE: "/api/connector/v1";
 export const MAX_CONNECTOR_REQUEST_BODY_BYTES: number;
+export const MAX_CHECK_WRITEBACK_BODY_BYTES: number;
 export const MAX_CONNECTOR_RESPONSE_BYTES: number;
 
 export type ConnectorPolicyError = {
@@ -39,7 +40,8 @@ export type AllowedConnectorRequest =
   | AllowedBridgeConnectorRequest
   | AllowedFinanceInsightConnectorRequest
   | AllowedBillMatchConnectorRequest
-  | AllowedBillMatchCapabilitiesRequest;
+  | AllowedBillMatchCapabilitiesRequest
+  | { allowed: true; target: "check-writeback"; upstreamPath: string; acceptsBody: boolean; kind: "snapshot" | "write" | "status" | "reconcile" };
 
 export function authenticateConnectorRequest(
   authorization: string | null,
@@ -60,6 +62,10 @@ export function parseCategoryMutation(
 
 export function parseMerchantMutation(
   value: unknown
+): ConnectorPolicyError | { allowed: true; body: string };
+
+export function parseCheckWritebackMutation(
+  value: unknown, kind: "snapshot" | "write" | "status" | "reconcile"
 ): ConnectorPolicyError | { allowed: true; body: string };
 
 export function parseReviewMutation(
