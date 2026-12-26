@@ -85,17 +85,17 @@ describe('bill matching v2', () => {
             {
               kind: 'amount',
               strength: 'exact',
-              contributionBasisPoints: 5_500,
+              contributionBasisPoints: 4_000,
             },
             {
               kind: 'date',
               strength: 'exact',
-              contributionBasisPoints: 2_500,
+              contributionBasisPoints: 2_000,
             },
             {
               kind: 'payee',
               strength: 'exact',
-              contributionBasisPoints: 1_500,
+              contributionBasisPoints: 3_500,
             },
             {
               kind: 'account',
@@ -132,7 +132,7 @@ describe('bill matching v2', () => {
     expect(result.matchStatus).toBe('ambiguous');
     expect(result.paymentStatus).toBe('ambiguous');
     expect(result.candidates.map((candidate) => candidate.rank)).toEqual([1, 2]);
-    expect(result.candidates[0]?.scoreGapBasisPoints).toBe(312);
+    expect(result.candidates[0]?.scoreGapBasisPoints).toBe(250);
     expect(result.candidates[1]?.scoreGapBasisPoints).toBeNull();
     expect(result.candidates[0]).not.toHaveProperty('receiptAssociation');
   });
@@ -156,14 +156,22 @@ describe('bill matching v2', () => {
     );
 
     expect(result.candidates.map((candidate) => candidate.scoreBasisPoints)).toEqual([
-      9_727, 8_500,
+      9_364, 6_500,
     ]);
     expect(result.candidates[0]?.signals[2]).toEqual({
       kind: 'payee',
       strength: 'strong',
-      contributionBasisPoints: 1_227,
+      contributionBasisPoints: 2_864,
     });
-    expect(result.candidates[0]?.scoreGapBasisPoints).toBe(1_227);
+    expect(result.candidates[0]?.scoreGapBasisPoints).toBe(2_864);
+    expect(result.matchStatus).toBe('matched');
+    const unrelatedOnly = rankBillMatchCandidatesV2(
+      { ...request(), receiptEvidence: undefined },
+      [transaction({ merchantName: 'Glowbar', payee: 'Glowbar' })],
+      searchContext
+    );
+    expect(unrelatedOnly.matchStatus).toBe('noMatch');
+    expect(unrelatedOnly.paymentStatus).toBe('unmatched');
   });
 
   it('accepts billDate as the fallback anchor and rejects unsafe scope fields', () => {
@@ -246,7 +254,7 @@ describe('bill matching v2', () => {
 
     expect(result.matchStatus).toBe('matched');
     expect(result.paymentStatus).toBe('paid');
-    expect(result.candidates[0]?.scoreBasisPoints).toBe(7_500);
+    expect(result.candidates[0]?.scoreBasisPoints).toBe(8_000);
     expect(
       result.candidates[0]?.signals.find((signal) => signal.kind === 'date')
     ).toEqual({

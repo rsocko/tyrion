@@ -18,6 +18,11 @@ export interface BillMatchTransactionV1 {
 export const BILL_MATCH_MINIMUM_SCORE_BASIS_POINTS_V1 = 7_000;
 export const BILL_MATCH_AMBIGUITY_GAP_BASIS_POINTS_V1 = 500;
 
+const AMOUNT_MAXIMUM = 4_000;
+const DATE_MAXIMUM = 2_000;
+const PAYEE_MAXIMUM = 3_500;
+const ACCOUNT_MAXIMUM = 500;
+
 export function defaultBillAmountToleranceMinorV1(amountMinor: number): number {
   return Math.max(100, Math.round(amountMinor * 0.02));
 }
@@ -70,22 +75,22 @@ export function scoreBillMatchCandidateV1(
   );
   const amountContribution =
     amountDelta === 0
-      ? 5_500
+      ? AMOUNT_MAXIMUM
       : amountTolerance > 0 && amountDelta <= amountTolerance
         ? Math.max(
             1,
-            Math.round(5_500 * (1 - amountDelta / (amountTolerance + 1)))
+            Math.round(AMOUNT_MAXIMUM * (1 - amountDelta / (amountTolerance + 1)))
           )
         : 0;
   const dateDelta = calendarDayDelta(request.dueDate, transaction.occurredOn);
   const dateContribution =
     dateDelta === 0
-      ? 2_500
+      ? DATE_MAXIMUM
       : request.dateWindowDays > 0 && dateDelta <= request.dateWindowDays
         ? Math.max(
             1,
             Math.round(
-              2_500 * (1 - dateDelta / (request.dateWindowDays + 1))
+              DATE_MAXIMUM * (1 - dateDelta / (request.dateWindowDays + 1))
             )
           )
         : 0;
@@ -93,12 +98,12 @@ export function scoreBillMatchCandidateV1(
     request.payeeName,
     transaction.merchantName
   );
-  const payeeContribution = Math.round(1_500 * payeeSimilarity);
+  const payeeContribution = Math.round(PAYEE_MAXIMUM * payeeSimilarity);
   const accountContribution =
     request.accountRef === undefined
-      ? 500
+      ? ACCOUNT_MAXIMUM
       : request.accountRef === transaction.accountRef
-        ? 500
+        ? ACCOUNT_MAXIMUM
         : 0;
   const scoreBasisPoints =
     amountContribution +
@@ -118,9 +123,9 @@ export function scoreBillMatchCandidateV1(
           ? 'medium'
           : 'low',
     signals: [
-      signal('amount', amountContribution, 5_500, amountDelta === 0),
-      signal('date', dateContribution, 2_500, dateDelta === 0),
-      signal('payee', payeeContribution, 1_500, payeeSimilarity === 1),
+      signal('amount', amountContribution, AMOUNT_MAXIMUM, amountDelta === 0),
+      signal('date', dateContribution, DATE_MAXIMUM, dateDelta === 0),
+      signal('payee', payeeContribution, PAYEE_MAXIMUM, payeeSimilarity === 1),
       request.accountRef === undefined
         ? {
             kind: 'account',
@@ -130,7 +135,7 @@ export function scoreBillMatchCandidateV1(
         : signal(
             'account',
             accountContribution,
-            500,
+            ACCOUNT_MAXIMUM,
             request.accountRef === transaction.accountRef
           ),
     ],

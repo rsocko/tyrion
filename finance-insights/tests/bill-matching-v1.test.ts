@@ -54,17 +54,17 @@ describe('bill matching v1', () => {
             {
               kind: 'amount',
               strength: 'exact',
-              contributionBasisPoints: 5_500,
+              contributionBasisPoints: 4_000,
             },
             {
               kind: 'date',
               strength: 'exact',
-              contributionBasisPoints: 2_500,
+              contributionBasisPoints: 2_000,
             },
             {
               kind: 'payee',
               strength: 'exact',
-              contributionBasisPoints: 1_500,
+              contributionBasisPoints: 3_500,
             },
             {
               kind: 'account',
@@ -87,6 +87,91 @@ describe('bill matching v1', () => {
     expect(result.candidates[0]?.transactionState).toBe('pending');
   });
 
+  it('uses symmetric date proximity to corroborate amount and payee', () => {
+    const result = rankBillMatchCandidatesV1(request(), [
+      transaction({ transactionRef: 'outside', occurredOn: '2026-08-23' }),
+      transaction({ transactionRef: 'after', occurredOn: '2026-08-16' }),
+      transaction({ transactionRef: 'before', occurredOn: '2026-08-14' }),
+      transaction({ transactionRef: 'exact' }),
+      transaction({ transactionRef: 'edge', occurredOn: '2026-08-22' }),
+    ]);
+
+    expect(result.candidates.map((candidate) => [
+      candidate.transactionRef,
+      candidate.scoreBasisPoints,
+      candidate.signals[1]?.contributionBasisPoints,
+    ])).toEqual([
+      ['exact', 10_000, 2_000],
+      ['before', 9_750, 1_750],
+      ['after', 9_750, 1_750],
+      ['edge', 8_250, 250],
+      ['outside', 8_000, 0],
+    ]);
+    expect(result.matchStatus).toBe('ambiguous');
+  });
+
+  it('prioritizes exact amount and payee over date without making date proof', () => {
+    const result = rankBillMatchCandidatesV1(request(), [
+      transaction({ transactionRef: 'all' }),
+      transaction({ transactionRef: 'late', occurredOn: '2026-08-23' }),
+      transaction({ transactionRef: 'wrong-payee', merchantName: 'Unrelated Merchant' }),
+      transaction({ transactionRef: 'wrong-amount', amountMinor: -10_000 }),
+    ]);
+    expect(result.candidates.map((candidate) => [
+      candidate.transactionRef,
+      candidate.scoreBasisPoints,
+    ])).toEqual([
+      ['all', 10_000],
+      ['late', 8_000],
+      ['wrong-payee', 6_500],
+      ['wrong-amount', 6_000],
+    ]);
+    for (const candidate of result.candidates.slice(2)) {
+      expect(rankBillMatchCandidatesV1(request(), [
+        transaction(candidate.transactionRef === 'wrong-payee'
+          ? { merchantName: 'Unrelated Merchant' }
+          : { amountMinor: -10_000 }),
+      ]).matchStatus).toBe('noMatch');
+    }
+  });
+
+  it('awards date credit only on the anchor when the window is zero', () => {
+    const result = rankBillMatchCandidatesV1(
+      { ...request(), dateWindowDays: 0 },
+      [
+        transaction({ transactionRef: 'same-day' }),
+        transaction({ transactionRef: 'next-day', occurredOn: '2026-08-16' }),
+      ]
+    );
+    expect(result.candidates.map((candidate) => candidate.signals[1]?.contributionBasisPoints))
+      .toEqual([2_000, 0]);
+  });
+
+  it('retains the amount tolerance decay and exact-only zero tolerance', () => {
+    const transactions = [
+      transaction({ transactionRef: 'exact' }),
+      transaction({ transactionRef: 'half', amountMinor: -12_470 }),
+      transaction({ transactionRef: 'edge', amountMinor: -12_595 }),
+      transaction({ transactionRef: 'outside', amountMinor: -12_596 }),
+    ];
+    const result = rankBillMatchCandidatesV1(request(), transactions);
+    expect(result.candidates.map((candidate) => [
+      candidate.transactionRef,
+      candidate.signals[0]?.contributionBasisPoints,
+    ])).toEqual([
+      ['exact', 4_000],
+      ['half', 2_008],
+      ['edge', 16],
+      ['outside', 0],
+    ]);
+    const exactOnly = rankBillMatchCandidatesV1(
+      { ...request(), amountToleranceMinor: 0 },
+      transactions.slice(0, 2)
+    );
+    expect(exactOnly.candidates.map((candidate) => candidate.signals[0]?.contributionBasisPoints))
+      .toEqual([4_000, 0]);
+  });
+
   it('ranks an abbreviated payee above an unrelated merchant', () => {
     const result = rankBillMatchCandidatesV1(
       { ...request(), payeeName: 'Lima Brothers Irrigation' },
@@ -103,7 +188,7 @@ describe('bill matching v1', () => {
     );
 
     expect(result.candidates.map((candidate) => candidate.scoreBasisPoints)).toEqual([
-      9_727, 8_500,
+      9_364, 6_500,
     ]);
     expect(result.candidates.map((candidate) => candidate.transactionRef)).toEqual([
       'transaction-invented-lima',
@@ -112,7 +197,7 @@ describe('bill matching v1', () => {
     expect(result.candidates[0]?.signals[2]).toEqual({
       kind: 'payee',
       strength: 'strong',
-      contributionBasisPoints: 1_227,
+      contributionBasisPoints: 2_864,
     });
     expect(result.candidates[1]?.signals[2]?.strength).toBe('none');
   });
@@ -132,7 +217,7 @@ describe('bill matching v1', () => {
       'exact', 'typo', 'closer', 'less-close',
     ]);
     expect(result.candidates.map((candidate) => candidate.scoreBasisPoints)).toEqual([
-      10_000, 9_903, 9_812, 9_727,
+      10_000, 9_774, 9_562, 9_364,
     ]);
     expect(result.candidates.map((candidate) => candidate.signals[2]?.strength)).toEqual([
       'exact', 'strong', 'strong', 'strong',
@@ -144,12 +229,12 @@ describe('bill matching v1', () => {
       { payee: 'Lima', merchant: 'Limo', contribution: 0 },
       { payee: 'Glowbar', merchant: 'Lima', contribution: 0 },
       { payee: '!!!!', merchant: '???', contribution: 0 },
-      { payee: 'Alpha Alphabet', merchant: 'Alpha', contribution: 750 },
+      { payee: 'Alpha Alphabet', merchant: 'Alpha', contribution: 1_750 },
       { payee: 'Irrigation', merchant: 'Irr', contribution: 0 },
       { payee: 'Irrigation', merchant: 'Xrrigation', contribution: 0 },
-      { payee: 'Irrigation', merchant: 'Irrigatioz', contribution: 1_227 },
-      { payee: 'Utility', merchant: 'Utilty', contribution: 1_125 },
-      { payee: 'Utility', merchant: 'Utillity', contribution: 1_167 },
+      { payee: 'Irrigation', merchant: 'Irrigatioz', contribution: 2_864 },
+      { payee: 'Utility', merchant: 'Utilty', contribution: 2_625 },
+      { payee: 'Utility', merchant: 'Utillity', contribution: 2_722 },
       { payee: 'Utility', merchant: 'Utliity', contribution: 0 },
     ];
     for (const { payee, merchant, contribution } of cases) {
@@ -176,7 +261,7 @@ describe('bill matching v1', () => {
       expect(result.candidates[0]?.signals[2]).toEqual({
         kind: 'payee',
         strength: 'exact',
-        contributionBasisPoints: 1_500,
+        contributionBasisPoints: 3_500,
       });
     }
   });
@@ -189,7 +274,7 @@ describe('bill matching v1', () => {
     expect(result.candidates[0]?.signals[2]).toEqual({
       kind: 'payee',
       strength: 'partial',
-      contributionBasisPoints: 375,
+      contributionBasisPoints: 875,
     });
   });
 
