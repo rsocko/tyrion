@@ -8,8 +8,12 @@ reviewed mappings and passes them per request; Tyrion does not store them.
 Capability discovery uses `GET /api/connector/v1/bill-matches` with the same
 server-only bearer authentication, browser-origin rejection, and no-store
 semantics as POST. A successful response is
-`{"contractVersion":"1.0","billMatchVersions":["1.0","2.0","3.0"]}`.
-Only a validated successful response containing `3.0` establishes support.
+`{"contractVersion":"1.0","billMatchVersions":["1.0","2.0","3.0"],"unmappedSearchSupported":true}`.
+Only a validated successful response containing `3.0` establishes v3 support.
+Namespace-free check and discovery additionally require
+`unmappedSearchSupported: true`; a missing or false field means unsupported,
+including on previously deployed v3 services. Capability consumers should
+accept additive fields.
 The pre-v3 gateway returns HTTP 405 with
 `{"error":{"code":"method_not_allowed","message":"Method not allowed for this operation"}}`
 for this GET. Authentication failures, unavailable services, network failures,
@@ -20,9 +24,12 @@ Pre-v3 POST of a small v3 request returns a generic `400 invalid_request`
 that a version is unsupported.
 
 The request uses the v2 bill fields, except that `candidateLimit` is under
-`search`. It additionally requires `connectorRef`, the exact connector reference
-used by the payee-pattern projection, and a `search` object. Optional
-`reviewedPayeeRefs` contains at most 50 `payee-v1_` projection references.
+`search`. It additionally requires a `search` object. Optional `connectorRef`
+must be the exact connector reference used by the payee-pattern projection.
+Optional `reviewedPayeeRefs` contains at most 50 `payee-v1_` projection references;
+nonempty reviewed references require `connectorRef`. When the capability is
+advertised, callers may omit `connectorRef` for either mode only when the
+reviewed list is empty or omitted. Older v3 services require `connectorRef`.
 
 ```json
 {
@@ -112,7 +119,8 @@ and optional receipt association. They add `payeeRef` and
 other score or user decision is implied. Payee references use the exact
 payee-pattern v1 identity derivation and supplied connector scope: they are
 opaque name-derived references, not Monarch merchant IDs, and a merchant rename
-changes the identity.
+changes the identity. Without `connectorRef`, every candidate has `payeeRef: null`
+and `reviewedPayeeMatch: false`; ordinary name-based scoring still applies.
 
 Search context retains v2's anchor, actual `windowStart`/`windowEnd`,
 `dateWindowDays`, scoring `amountToleranceMinor`, freshness timestamps,

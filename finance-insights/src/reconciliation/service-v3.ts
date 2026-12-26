@@ -27,8 +27,10 @@ export function rankBillMatchCandidatesV3(
     candidateLimit: 1,
   };
   const ranked = transactions.filter((item) => !excluded.has(item.transactionRef)).map((item) => {
-    const payeeRef = derivePayeePatternRefV1(identityNamespace, request.connectorRef, item.merchantName);
-    const reviewedPayeeMatch = reviewed.has(payeeRef);
+    const payeeRef = request.connectorRef === undefined
+      ? null
+      : derivePayeePatternRefV1(identityNamespace, request.connectorRef, item.merchantName);
+    const reviewedPayeeMatch = payeeRef !== null && reviewed.has(payeeRef);
     const score = scoreBillMatchCandidateV1(
       scoringRequest,
       reviewedPayeeMatch ? { ...item, merchantName: request.payee } : item,
