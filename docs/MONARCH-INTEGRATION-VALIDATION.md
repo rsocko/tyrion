@@ -34,6 +34,14 @@ late-payment search through the current check date, authorization, browser rejec
 invalid caller scope, malformed response, and unavailable dependency behavior. No
 live bill or transaction fixture is permitted.
 
+V1/v2/v3 matching now subdivides saturated normalized Bridge date windows rather
+than rejecting every first page with more than 100 results. Deterministic checks
+cover complete multi-day retrieval, the Bridge normalized-filter scan cap,
+single-day saturation, and a shared 128-call/30-second bound across all accounts
+and retries. V3 distinguishes date/amount bounds from retrieval density/work
+exhaustion; v1/v2 preserve their legacy public error vocabulary. No live
+compatibility or incident-cause claim follows from these synthetic checks.
+
 For a future Bridge client-version upgrade, the controlled read-only live matrix must
 also confirm that the existing transaction DTO still provides `id`, `date`, `amount`,
 `merchant.name`, `account.id`, `account.displayName`, optional `account.mask`,

@@ -61,12 +61,42 @@ remain the scoring basis even when discovery uses different search bounds.
 `candidateLimit` defaults to 20 and is limited to 1..50. The optional
 `excludedTransactionRefs` list is bounded to 100 and is applied before
 ranking and limiting. The request body is bounded to 32 KiB for v3; v1/v2
-remain limited to 1 KiB. Searches spanning more than 3,660 inclusive days,
-amount bounds beyond the Bridge query range, and incomplete upstream pages
-fail closed with `422 bill_match_query_too_broad`. Other v2 failure codes and
+remain limited to 1 KiB. Searches spanning more than 3,660 inclusive days
+and amount bounds beyond the Bridge query range fail closed with
+`422 bill_match_query_too_broad`. Saturated account/date windows (a remaining
+Bridge cursor/total, or its `400 transaction_query_too_broad` scan cap) are
+retried as disjoint inclusive date halves until complete. The entire request,
+including all accounts, primary chunks, expansion, and retries, permits at most
+128 transaction calls within one 30-second deadline. A saturated single day or
+exhausted call budget fails closed with `422 bill_match_search_limit_exceeded`:
+`{"error":{"code":"bill_match_search_limit_exceeded","message":"Bill match search exceeded the bounded retrieval limit"}}`.
+This is a retrieval density/work limit, not proof that the caller's date range
+is excessive. Narrowing dates may not help a saturated single day; narrowing
+the amount tolerance or reviewing configured account exclusions may help.
+Actual transport/upstream failures remain `503 bill_match_source_unavailable`;
+malformed normalized responses remain `502 invalid_bill_match_source_response`.
+Changed parent/child totals, missing previously observed normalized rows, or
+conflicting/duplicate identities during subdivision also fail with that 502.
+No upstream error text is exposed. Other v2 failure codes and
 security boundaries apply. Result truncation is separate from incomplete source
 search: `resultsTruncated` reports that ranked candidates exceeded the result
 limit; an incomplete source search never returns successful results.
+
+## Safe incident diagnostics
+
+The capability GET establishes API support, not the deployed image revision.
+Successful image publication is likewise not evidence that containers pulled or
+recreated it. Operators should compare running UI and Bridge image revision labels
+and digests with the trusted publication for the intended commit, using their
+private infrastructure tooling. Do not inspect or share container environments,
+tokens, volumes, session paths, or live transaction payloads.
+
+For a failed search, retain only the endpoint, contract version, mode, HTTP status,
+sanitized error code, and correlation timestamp in restricted operational records.
+Do not capture the request body, response candidates, identifiers, amount values,
+account lists, or raw upstream errors. An old `bill_match_query_too_broad` alone
+cannot distinguish incomplete pages from date/amount bounds, and the screenshot
+alone cannot establish which request or deployed revision generated it.
 
 The response contains `contractVersion`, `requestRef`, `billRef`,
 `disposition`, `advisoryTransactionRef`, `candidates`, and `searchContext`.

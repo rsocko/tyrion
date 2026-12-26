@@ -433,11 +433,20 @@ before(async () => {
         const accountRef = searchParams.get("account_id");
         const startDate = searchParams.get("start_date");
         const endDate = searchParams.get("end_date");
+        if ((responseMode === "scan-cap" && startDate !== endDate) || responseMode === "scan-cap-always") {
+          response.writeHead(400, { "Content-Type": "application/json" });
+          response.end(JSON.stringify({
+            error: { code: "transaction_query_too_broad", message: "synthetic upstream detail" },
+          }));
+          return;
+        }
         const transactions = bridgeTransactions.filter(
           (transaction) =>
             (!accountRef || transaction.account.id === accountRef) &&
             (!startDate || transaction.date >= startDate) &&
-            (!endDate || transaction.date <= endDate)
+            (!endDate || transaction.date <= endDate) &&
+            !(responseMode === "drop-child" && startDate === endDate &&
+              transaction.id === "transaction-invented-page-100")
         );
         const total =
           bridgeTransactionTotal === bridgeTransactions.length
@@ -453,9 +462,9 @@ before(async () => {
             provider: "live",
             fetchedAt: "2026-08-11T14:00:00.123456Z",
           },
-          transactions,
+          transactions: transactions.slice(0, 100),
           total,
-          page: { limit: 100, nextCursor: bridgeTransactionNextCursor },
+          page: { limit: 100, nextCursor: bridgeTransactionNextCursor ?? (transactions.length > 100 ? "synthetic-next-page" : null) },
         }));
         return;
       }
@@ -3920,7 +3929,148 @@ test("bill matching v3 discovers earlier candidates and excludes dismissed trans
     method: "POST", headers: insightHeaders({ Host: undefined }), body: JSON.stringify(request),
   });
   assert.equal(incomplete.status, 422);
-  assert.equal((await incomplete.json()).error.code, "bill_match_query_too_broad");
+  assert.equal((await incomplete.json()).error.code, "bill_match_search_limit_exceeded");
+});
+
+test("bill matching v1, v2 and v3 complete saturated windows without dropping candidates", async () => {
+  bridgeAccounts = [{ ...bridgeAccounts[0], id: "account-invented-checking" }];
+  const base = bridgeTransactions[0];
+  bridgeTransactions = Array.from({ length: 101 }, (_, index) => ({
+    ...base, id: `transaction-invented-page-${index}`,
+    date: index < 50 ? "2026-08-14" : "2026-08-15",
+  }));
+  bridgeTransactionTotal = bridgeTransactions.length;
+  for (const version of ["1.0", "2.0", "3.0"]) {
+    const request = version === "1.0" ? {
+      contractVersion: version, billRef: "bill-invented", amountMinor: 12345,
+      currency: "USD", dueDate: "2026-08-15", payeeName: "Invented Utility Company",
+    } : {
+      contractVersion: version, requestRef: "request-invented", billRef: "bill-invented",
+      payee: "Invented Utility Company", expectedAmountMinor: 12345,
+      currency: "USD", dueDate: "2026-08-15", accountScope: "configuredEligible",
+      ...(version === "3.0" ? { connectorRef: "connector-invented",
+        search: { mode: "discovery", startDate: "2026-08-14", endDate: "2026-08-15" } } : {}),
+    };
+    const before = receivedRequests.length;
+    const response = await fetch(`${uiUrl}/api/connector/v1/bill-matches`, {
+      method: "POST", headers: insightHeaders({ Host: undefined }), body: JSON.stringify(request),
+    });
+    assert.equal(response.status, 200, version);
+    const result = await response.json();
+    if (version !== "1.0") assert.equal(result.searchContext.candidatePoolSize, 101);
+    if (version === "3.0") assert.equal(result.searchContext.resultsTruncated, true);
+    const lookups = receivedRequests.slice(before).filter((entry) => entry.path.startsWith("/transactions?"));
+    assert.ok(lookups.length > 1 && lookups.length <= 128, version);
+    assert.ok(lookups.every((entry) => !entry.path.includes("cursor=")), version);
+  }
+});
+
+test("bill matching subdivides Bridge scan-cap errors but never succeeds on single-day saturation", async () => {
+  bridgeAccounts = [{ ...bridgeAccounts[0], id: "account-invented-checking" }];
+  bridgeResponseMode = "scan-cap";
+  const request = {
+    contractVersion: "3.0", requestRef: "request-invented", billRef: "bill-invented",
+    connectorRef: "connector-invented", payee: "Invented Utility Company",
+    expectedAmountMinor: 12345, currency: "USD", dueDate: "2026-08-15",
+    accountScope: "configuredEligible",
+    search: { mode: "discovery", startDate: "2026-08-14", endDate: "2026-08-15" },
+  };
+  const before = receivedRequests.length;
+  const response = await fetch(`${uiUrl}/api/connector/v1/bill-matches`, {
+    method: "POST", headers: insightHeaders({ Host: undefined }), body: JSON.stringify(request),
+  });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).searchContext.candidatePoolSize, 1);
+  assert.equal(receivedRequests.slice(before).filter((entry) => entry.path.startsWith("/transactions?")).length, 3);
+  bridgeResponseMode = "normal";
+  bridgeTransactions = Array.from({ length: 101 }, (_, index) => ({
+    ...bridgeTransactions[0], id: `transaction-invented-dense-${index}`,
+  }));
+  bridgeTransactionTotal = 101;
+  const saturated = await fetch(`${uiUrl}/api/connector/v1/bill-matches`, {
+    method: "POST", headers: insightHeaders({ Host: undefined }), body: JSON.stringify(request),
+  });
+  assert.equal(saturated.status, 422);
+  assert.equal(saturated.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await saturated.json(), { error: {
+    code: "bill_match_search_limit_exceeded",
+    message: "Bill match search exceeded the bounded retrieval limit",
+  } });
+  bridgeTransactions = [];
+  bridgeTransactionTotal = 0;
+  bridgeResponseMode = "scan-cap-always";
+  const scanSaturated = await fetch(`${uiUrl}/api/connector/v1/bill-matches`, {
+    method: "POST", headers: insightHeaders({ Host: undefined }), body: JSON.stringify(request),
+  });
+  assert.equal(scanSaturated.status, 422);
+  assert.equal((await scanSaturated.json()).error.code, "bill_match_search_limit_exceeded");
+});
+
+test("bill matching v1 and v2 retry Bridge scan caps with unchanged success contracts", async () => {
+  bridgeAccounts = [{ ...bridgeAccounts[0], id: "account-invented-checking" }];
+  bridgeResponseMode = "scan-cap";
+  for (const version of ["1.0", "2.0"]) {
+    const response = await fetch(`${uiUrl}/api/connector/v1/bill-matches`, {
+      method: "POST", headers: insightHeaders({ Host: undefined }), body: JSON.stringify(
+        version === "1.0" ? {
+          contractVersion: version, billRef: "bill-invented", amountMinor: 12345,
+          currency: "USD", dueDate: "2026-08-15", payeeName: "Invented Utility Company",
+        } : {
+          contractVersion: version, requestRef: "request-invented", billRef: "bill-invented",
+          payee: "Invented Utility Company", expectedAmountMinor: 12345,
+          currency: "USD", dueDate: "2026-08-15", accountScope: "configuredEligible",
+        }
+      ),
+    });
+    assert.equal(response.status, 200, version);
+    assert.equal((await response.json()).matchStatus, "matched", version);
+  }
+});
+
+test("bill matching bounds total transaction calls across all accounts", async () => {
+  bridgeAccounts = Array.from({ length: 200 }, (_, index) => ({
+    ...bridgeAccounts[0], id: `account-invented-budget-${index}`,
+  }));
+  bridgeTransactions = [];
+  bridgeTransactionTotal = 0;
+  const before = receivedRequests.length;
+  const response = await fetch(`${uiUrl}/api/connector/v1/bill-matches`, {
+    method: "POST", headers: insightHeaders({ Host: undefined }), body: JSON.stringify({
+      contractVersion: "3.0", requestRef: "request-invented", billRef: "bill-invented",
+      connectorRef: "connector-invented", payee: "Invented Utility Company",
+      expectedAmountMinor: 12345, currency: "USD", dueDate: "2026-08-15",
+      accountScope: "configuredEligible",
+      search: { mode: "discovery", startDate: "2026-08-15", endDate: "2026-08-15" },
+    }),
+  });
+  assert.equal(response.status, 422);
+  assert.equal((await response.json()).error.code, "bill_match_search_limit_exceeded");
+  const lookups = receivedRequests.slice(before).filter((entry) => entry.path.startsWith("/transactions?"));
+  assert.ok(lookups.length > 0 && lookups.length <= 128);
+});
+
+test("bill matching rejects changed source totals during subdivision instead of returning partial results", async () => {
+  bridgeAccounts = [{ ...bridgeAccounts[0], id: "account-invented-checking" }];
+  bridgeTransactions = Array.from({ length: 101 }, (_, index) => ({
+    ...bridgeTransactions[0], id: `transaction-invented-page-${index}`,
+    date: index < 50 ? "2026-08-14" : "2026-08-15",
+  }));
+  bridgeTransactionTotal = 101;
+  bridgeResponseMode = "drop-child";
+  const response = await fetch(`${uiUrl}/api/connector/v1/bill-matches`, {
+    method: "POST", headers: insightHeaders({ Host: undefined }), body: JSON.stringify({
+      contractVersion: "3.0", requestRef: "request-invented", billRef: "bill-invented",
+      connectorRef: "connector-invented", payee: "Invented Utility Company",
+      expectedAmountMinor: 12345, currency: "USD", dueDate: "2026-08-15",
+      accountScope: "configuredEligible",
+      search: { mode: "discovery", startDate: "2026-08-14", endDate: "2026-08-15" },
+    }),
+  });
+  assert.equal(response.status, 502);
+  assert.deepEqual(await response.json(), { error: {
+    code: "invalid_bill_match_source_response",
+    message: "Transaction source returned an invalid response",
+  } });
 });
 
 test("bill matching v3 bounds request lists and search windows without changing v2 limits", async () => {
