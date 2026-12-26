@@ -80,11 +80,38 @@ describe('bill matching v3', () => {
     expect(ambiguous.candidates[0]?.transactionState).toBe('pending');
   });
 
+  it.each(['check', 'discovery'] as const)('ranks %s without inventing payee identity', (mode) => {
+    const { connectorRef: _connectorRef, ...unmapped } = input;
+    const request = parseBillMatchRequestV3({ ...unmapped, search: { mode } });
+    const result = rankBillMatchCandidatesV3(request, [transaction('txn-invented', 'Invented Payee')], context, namespace).response;
+    const configured = rankBillMatchCandidatesV3(parseBillMatchRequestV3({ ...input, search: { mode } }), [transaction('txn-invented', 'Invented Payee')], context, namespace).response;
+    expect(result.candidates[0]).toMatchObject({ payeeRef: null, reviewedPayeeMatch: false });
+    expect(result.candidates[0]?.scoreBasisPoints).toBe(configured.candidates[0]?.scoreBasisPoints);
+    expect(result.candidates[0]?.signals).toEqual(configured.candidates[0]?.signals);
+    expect(configured.candidates[0]?.payeeRef).not.toBeNull();
+  });
+
+  it.each(['check', 'discovery'] as const)('supports unmapped v4 %s with a check indicator', (mode) => {
+    const { connectorRef: _connectorRef, ...unmapped } = inputV4;
+    const request = parseBillMatchRequestV4({ ...unmapped, search: { mode } });
+    const item = { ...transaction('txn-invented', 'Invented Payee'), statementDescriptors: [{ text: 'CHECK # 0123' }] };
+    const result = rankBillMatchCandidatesV4(request, [item], context, namespace).response;
+    expect(result.candidates[0]).toMatchObject({
+      payeeRef: null, reviewedPayeeMatch: false, checkNumberIndicator: '0123',
+    });
+    const payeeRef = derivePayeePatternRefV1(namespace, connectorRef, 'Invented Payee');
+    expect(() => parseBillMatchRequestV4({ ...unmapped, reviewedPayeeRefs: [payeeRef], search: { mode } })).toThrow();
+  });
+
   it('validates bounded controls and prevents discovery overrides in ordinary checks', () => {
     expect(() => parseBillMatchRequestV3({ ...input, search: { mode: 'check', amountMinor: 100 } })).toThrow();
     expect(() => parseBillMatchRequestV3({ ...input, search: { mode: 'discovery', candidateLimit: 51 } })).toThrow();
     expect(() => parseBillMatchRequestV3({ ...input, search: { mode: 'discovery', excludedTransactionRefs: Array(101).fill('x') } })).toThrow();
     expect(() => parseBillMatchRequestV3({ ...input, reviewedPayeeRefs: ['not-a-payee-ref'] })).toThrow();
+    const { connectorRef: _connectorRef, ...unmapped } = input;
+    const payeeRef = derivePayeePatternRefV1(namespace, connectorRef, 'Invented Payee');
+    expect(() => parseBillMatchRequestV3({ ...unmapped, reviewedPayeeRefs: [payeeRef] })).toThrow();
+    expect(() => parseBillMatchRequestV3({ ...unmapped, connectorRef: null })).toThrow();
   });
 
   it('adds only a conservative descriptor-derived check indicator in v4', () => {

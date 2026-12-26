@@ -17,7 +17,7 @@ export const billMatchResponseSchemaV4 = z.strictObject({
   advisoryTransactionRef: sourceReferenceSchema.nullable(),
   candidates: z.array(billMatchCandidateSchemaV2.extend({
     rank: z.number().int().min(1).max(50),
-    payeeRef: payeeRefSchema,
+    payeeRef: payeeRefSchema.nullable(),
     reviewedPayeeMatch: z.boolean(),
     checkNumberIndicator: z.string().regex(/^[0-9]{1,12}$/).nullable(),
   })).max(50),

@@ -342,7 +342,7 @@ async function proxyConnectorRequest(
   }
 
   if (policy.target === "bill-match-capabilities") {
-    return financeInsightJson({ contractVersion: "1.0", billMatchVersions: ["1.0", "2.0", "3.0", "4.0"] });
+    return financeInsightJson({ contractVersion: "1.0", billMatchVersions: ["1.0", "2.0", "3.0", "4.0"], unmappedSearchSupported: true });
   }
 
   if (policy.target === "finance-insight") {
